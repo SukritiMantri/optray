@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "optray"
+version = "0.2.0.dev1"
+description = "An exact, thick-lens, non-paraxial sequential optical ray tracer with off-axis field analysis, polychromatic tracing, physical-optics PSF/MTF, Zernike decomposition, and constrained optimization."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Sukriti Mantri" }]
+keywords = ["optics", "ray tracing", "lens design", "wavefront", "aberrations", "PSF", "MTF", "Zernike"]
+dependencies = ["numpy>=1.21", "scipy>=1.7", "matplotlib>=3.4"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "pyyaml>=6"]
+
+# When the public repo exists, add its links here, e.g.:
+# [project.urls]
+# Homepage = "https://github.com/<user>/optray"
+# Repository = "https://github.com/<user>/optray"
+# Issues = "https://github.com/<user>/optray/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/optray"]

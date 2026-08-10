@@ -1,0 +1,28 @@
+# ── macOS / editor junk ─────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ── Python bytecode cache ───────────────────────────
+__pycache__/
+*.pyc
+
+# ── build / packaging artifacts ─────────────────────
+build/
+dist/
+*.egg-info/
+
+# ── test / notebook caches (for when you add them) ──
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ── virtual environments ────────────────────────────
+.venv/
+venv/
+
+# ── belt-and-suspenders: never publish private files ─
+# (not needed today since they live in a separate folder,
+#  but this catches them if one is ever dropped in here)
+*.docx
+conversation_log.md
+v0.2_decisions.md
+TODO.md

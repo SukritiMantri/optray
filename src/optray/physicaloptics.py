@@ -1,0 +1,191 @@
+"""Physical optics: PSF + Strehl, and a generic mode-overlap coupling.
+
+The PSF is a general analysis (not application-specific): diffract the
+exit-pupil field (imposed amplitude x exp(i k W)) to the focal plane. The
+coupling utility is generic — the overlap of that focal field with ANY target
+mode field.
+"""
+from __future__ import annotations
+from dataclasses import dataclass
+import numpy as np
+import matplotlib.pyplot as plt
+
+
+@dataclass
+class PSF:
+    """Physical-optics point-spread function at best focus."""
+    intensity: np.ndarray   # normalized focal-plane intensity (peak = 1), indexed [x, y]
+    axis_um: np.ndarray     # focal-plane coordinate [µm]
+    strehl: float
+
+    def plot(self):
+        return _plot_psf(self)
+
+
+@dataclass
+class GaussianMode:
+    """A Gaussian target mode for coupling (1/e^2 field radius `waist_um`, in µm).
+
+    Generic: any object exposing ``field(x_um, y_um)`` can be used as a target
+    mode; this is just the common Gaussian case.
+    """
+    waist_um: float
+
+    def field(self, x_um, y_um):
+        """Complex mode amplitude on the focal grid (Gaussian, 1/e^2 radius = waist_um)."""
+        return np.exp(-((x_um ** 2 + y_um ** 2) / self.waist_um ** 2))
+
+
+def _focal_field(result, Nf=201, window_factor=16):
+    """Direct-Fraunhofer focal field from the ray-traced exit-pupil wavefront.
+
+    Amplitude is imposed as a Gaussian on the ray footprint (rays carry phase,
+    not amplitude); phase is exp(i k W). Returns (E, E0, f):
+    aberrated field, diffraction-limited field (W=0), and the focal axis [m].
+    """
+    al = result.alive
+    zf = result.best_focus
+    # Wavefront referenced to THIS field's image point (centroid), piston+tilt removed,
+    # on exit-pupil coordinates — so the PSF re-centers correctly on- AND off-axis.
+    xp, yp, Wwaves = result._opd_waves(zf)
+    _, _, z_pupil = result._pupil_coords(al)                          # exit-pupil plane z
+    lam = result.wavelength_nm * 1e-9
+    x, y, Wt = xp * 1e-3, yp * 1e-3, Wwaves * lam                     # m (waves -> metres)
+    wcx = max(np.abs(x).max(), 1e-9)
+    wcy = max(np.abs(y).max(), 1e-9)
+    A = np.exp(-(x ** 2 / wcx ** 2 + y ** 2 / wcy ** 2))              # imposed apodization
+    R = (zf - z_pupil) * 1e-3                                         # exit pupil -> focus [m]
+    k = 2 * np.pi / lam
+    na = max(result.image_na(), 1e-6)
+    fwin = window_factor * (0.61 * lam / na)                         # ~ several Airy radii
+    f = (np.arange(Nf) - Nf // 2) * (fwin / Nf)                      # focal coord [m]
+    Mx = np.exp(-1j * k * np.outer(f, x) / R)
+    My = np.exp(-1j * k * np.outer(f, y) / R)
+    E = (Mx * (A * np.exp(1j * k * Wt))) @ My.T                      # aberrated
+    E0 = (Mx * A) @ My.T                                             # diffraction-limited
+    return E, E0, f
+
+
+def psf(result, plot=True, Nf=201) -> PSF:
+    """Diffract the exit-pupil field to focus → PSF (+ Strehl ratio)."""
+    E, E0, f = _focal_field(result, Nf)
+    I = np.abs(E) ** 2
+    strehl = float(I.max() / (np.abs(E0) ** 2).max())
+    obj = PSF(I / I.max(), f * 1e6, strehl)
+    if plot:
+        _plot_psf(obj)
+    return obj
+
+
+def _plot_psf(p: PSF):
+    fig, ax = plt.subplots(figsize=(4.6, 4.0))
+    lo, hi = float(p.axis_um.min()), float(p.axis_um.max())
+    im = ax.imshow(p.intensity.T, extent=[lo, hi, lo, hi], origin="lower", cmap="inferno")
+    plt.colorbar(im, ax=ax, label="norm. intensity")
+    ax.set_xlabel("x (µm)"); ax.set_ylabel("y (µm)")
+    ax.set_title(f"PSF — Strehl {p.strehl:.3f}")
+    plt.tight_layout(); plt.show()
+    return fig
+
+
+@dataclass
+class MTF:
+    """Modulation transfer function (sagittal + tangential) vs spatial frequency."""
+    freq: np.ndarray        # spatial frequency [cycles/mm]
+    sagittal: np.ndarray    # MTF along x (0..1)
+    tangential: np.ndarray  # MTF along y (0..1)
+    cutoff: float           # incoherent diffraction cutoff = 2*NA/lambda [cycles/mm]
+
+    def plot(self):
+        return _plot_mtf(self)
+
+
+def mtf(result, plot=True, Nf=256) -> MTF:
+    """Modulation transfer function from the physical-optics PSF (|FFT(PSF)|).
+
+    The OTF is the Fourier transform of the PSF; the MTF is its normalized
+    magnitude. Sagittal/tangential cuts are taken through DC. A near-perfect
+    system approaches the diffraction-limited curve (0 at 2*NA/lambda)."""
+    E, _, f = _focal_field(result, Nf)
+    I = np.abs(E) ** 2
+    df = float(f[1] - f[0])                                  # focal sample spacing [m]
+    otf = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(I)))
+    m = np.abs(otf)
+    m /= m[Nf // 2, Nf // 2]                                 # normalize OTF(0) = 1
+    freq = np.fft.fftshift(np.fft.fftfreq(Nf, d=df)) * 1e-3  # cycles/mm
+    pos = freq >= 0
+    na = max(result.image_na(), 1e-6)
+    cutoff = 2.0 * na / (result.wavelength_nm * 1e-6)
+    obj = MTF(freq[pos], m[pos, Nf // 2], m[Nf // 2, pos], float(cutoff))
+    if plot:
+        _plot_mtf(obj)
+    return obj
+
+
+def _plot_mtf(mt: MTF):
+    keep = mt.freq <= 1.15 * mt.cutoff
+    fig, ax = plt.subplots(figsize=(5.2, 3.6))
+    ax.plot(mt.freq[keep], mt.sagittal[keep], "-", color="#2A3C73", label="sagittal")
+    ax.plot(mt.freq[keep], mt.tangential[keep], "--", color="#E8743B", label="tangential")
+    ax.axvline(mt.cutoff, color="#1E8449", ls=":", lw=1.0, label=f"cutoff {mt.cutoff:.0f} c/mm")
+    ax.set_xlabel("spatial frequency (cycles/mm)"); ax.set_ylabel("MTF")
+    ax.set_ylim(0, 1.02); ax.set_title("MTF"); ax.legend(fontsize=8); ax.grid(alpha=0.3)
+    plt.tight_layout(); plt.show()
+    return fig
+
+
+@dataclass
+class EncircledEnergy:
+    """Cumulative PSF energy fraction within a radius of the focal centroid."""
+    radius_um: np.ndarray   # radius [µm]
+    fraction: np.ndarray    # enclosed energy fraction (0..1)
+    r80: float              # radius containing 80% of the energy [µm]
+
+    def plot(self):
+        return _plot_encircled(self)
+
+
+def encircled_energy(result, plot=True, Nf=201) -> EncircledEnergy:
+    """Fraction of PSF energy within a radius (centered on the focal centroid)."""
+    E, _, f = _focal_field(result, Nf)
+    I = np.abs(E) ** 2
+    fx = f * 1e6                                             # µm
+    X, Y = np.meshgrid(fx, fx, indexing="ij")
+    tot = I.sum()
+    xc = (X * I).sum() / tot
+    yc = (Y * I).sum() / tot
+    r = np.hypot(X - xc, Y - yc).ravel()
+    order = np.argsort(r)
+    rr = r[order]
+    cum = np.cumsum(I.ravel()[order]) / tot
+    r80 = float(rr[np.searchsorted(cum, 0.8)])
+    obj = EncircledEnergy(rr, cum, r80)
+    if plot:
+        _plot_encircled(obj)
+    return obj
+
+
+def _plot_encircled(ee: EncircledEnergy):
+    fig, ax = plt.subplots(figsize=(4.8, 3.6))
+    ax.plot(ee.radius_um, ee.fraction, "-", color="#2A3C73")
+    ax.axhline(0.8, color="#888", ls=":", lw=0.8)
+    ax.axvline(ee.r80, color="#E8743B", ls="--", lw=1.0, label=f"80% @ {ee.r80:.2f} µm")
+    ax.set_xlabel("radius (µm)"); ax.set_ylabel("enclosed energy")
+    ax.set_ylim(0, 1.02); ax.set_xlim(0, min(ee.radius_um.max(), 6 * ee.r80 + 1e-9))
+    ax.set_title("Encircled energy"); ax.legend(fontsize=8); ax.grid(alpha=0.3)
+    plt.tight_layout(); plt.show()
+    return fig
+
+
+def coupling(result, mode, Nf=201) -> float:
+    """Power overlap (0..1) of the focal field with `mode` (any target field).
+
+    eta = |<E_focus | E_mode>|^2 / (<E_focus|E_focus> <E_mode|E_mode>)
+    """
+    E, _, f = _focal_field(result, Nf)
+    fx_um = f * 1e6
+    X, Y = np.meshgrid(fx_um, fx_um, indexing="ij")
+    Em = mode.field(X, Y)
+    num = np.abs(np.sum(E * np.conj(Em))) ** 2
+    den = np.sum(np.abs(E) ** 2) * np.sum(np.abs(Em) ** 2)
+    return float(num / den)
