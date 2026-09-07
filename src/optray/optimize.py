@@ -92,7 +92,7 @@ def _accessors(system, handle):
 
 def optimize(system, vary: List[str], minimize: str = "rms_wavefront",
              source=None, method: str = "Powell", maxiter: int = 300,
-             target_efl=None, efl_tol: float = 1e-3):
+             target_efl=None, efl_tol: float = 1e-3, bounds=None):
     """Adjust the parameters named in `vary` to minimize `minimize`.
 
     Parameters
@@ -100,6 +100,10 @@ def optimize(system, vary: List[str], minimize: str = "rms_wavefront",
     vary : list of parameter handles, e.g. ["s1.radius", "s1.conic", "s1.asph[0]"].
            ('s<i>' is 1-indexed; attribute is radius | conic | thickness | asph[k].)
     minimize : scalar metric to reduce: 'rms_wavefront' (default) or 'rms_spot'.
+    bounds : optional per-variable **hard limits** (physical units), as a dict mapping a
+             handle to ``(lo, hi)`` — e.g. ``bounds={"s1.thickness": (1, 15)}``. Use ``None``
+             on either side for one-sided (``(1, None)``). Unlisted variables are unbounded.
+             Keeps a thickness/radius from running away (Zemax's boundary-operand role).
     source : the ray source to trace on each iteration (required). May be a
              single-result source (``Collimated``/``PointSource``) **or** a
              ``Pupil`` — with ``Pupil`` the aperture comes from the stop and the
@@ -126,6 +130,19 @@ def optimize(system, vary: List[str], minimize: str = "rms_wavefront",
     gets, sets = zip(*[_accessors(system, h) for h in vary])
     x0 = np.array([g() for g in gets], float)
     scale = np.where(np.abs(x0) > 1e-9, np.abs(x0), 1.0)      # condition the search
+
+    sci_bounds = None                                        # per-variable hard limits (scaled)
+    if bounds:
+        sci_bounds = []
+        for k, (h, sc) in enumerate(zip(vary, scale)):
+            lo, hi = bounds.get(h, (None, None))
+            los = lo / sc if lo is not None else None
+            his = hi / sc if hi is not None else None
+            sci_bounds.append((los, his))
+            if los is not None and x0[k] / sc < los:         # clip the start into range
+                x0[k] = los * sc
+            if his is not None and x0[k] / sc > his:
+                x0[k] = his * sc
 
     def apply(xn):
         for s, v in zip(sets, xn * scale):
@@ -168,7 +185,7 @@ def optimize(system, vary: List[str], minimize: str = "rms_wavefront",
         opts = {"maxiter": maxiter, "xatol": 1e-6, "fatol": 1e-9}
     else:                                                    # Powell et al.
         opts = {"maxiter": maxiter, "xtol": 1e-6, "ftol": 1e-9}
-    res = _min(cost, x0 / scale, method=method, options=opts)
+    res = _min(cost, x0 / scale, method=method, options=opts, bounds=sci_bounds)
 
     if res.fun <= cost0:
         apply(res.x)

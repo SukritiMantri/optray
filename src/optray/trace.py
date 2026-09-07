@@ -36,17 +36,27 @@ def _trace_bundle(system, P, d, opl, alive, wl=None):
     system's primary wavelength."""
     if wl is None:
         wl = system.wavelength_nm
-    zvals, z = [], 0.0
+    zvals, z, pdir = [], 0.0, 1.0                   # pdir flips at each mirror (auto-fold, +z→−z)
     for surf in system.surfaces:
         zvals.append(z)
-        z += surf.thickness
+        if surf.is_mirror:
+            pdir = -pdir
+        z += pdir * surf.thickness
 
+    from .coordbreak import into_element, out_element
+    perts = getattr(system, "perturbations", None) or []
     n_prev = 1.0
     xp = yp = None
     last = len(system.surfaces) - 1
     path = [P.copy()]                               # ray positions at each surface (for layout)
     for i, surf in enumerate(system.surfaces):
-        n_next = index(surf.glass, wl)
+        mirror = surf.is_mirror
+        n_next = n_prev if mirror else (index(surf.glass, wl) + surf.dn)   # mirror keeps the medium
+        # tilt/decenter: refract this surface in its element's LOCAL frame
+        pert = next((p for p in perts if p.covers(i)), None)
+        if pert is not None:
+            Rm, piv = pert.matrix(), zvals[pert.first - 1]
+            P, d = into_element(P, d, pert.dec, Rm, piv)
         Q, val, t = surf.intersect(P, d, z0=zvals[i])
         alive = alive & val
         opl = opl + n_prev * t
@@ -54,19 +64,24 @@ def _trace_bundle(system, P, d, opl, alive, wl=None):
         N = np.stack([-gx, -gy, np.ones_like(gx)], axis=1)
         N /= np.linalg.norm(N, axis=1, keepdims=True)
         N *= -np.sign(np.sum(d * N, axis=1))[:, None]
-        mu = n_prev / n_next
-        cosi = -np.sum(d * N, axis=1)
-        s2 = mu * mu * (1.0 - cosi * cosi)
-        alive = alive & (s2 <= 1.0)
-        cost = np.sqrt(np.clip(1.0 - s2, 0.0, None))
-        dd = mu * d + (mu * cosi - cost)[:, None] * N
+        if mirror:                                   # reflect: d' = d − 2(d·N)N
+            dd = d - 2.0 * np.sum(d * N, axis=1)[:, None] * N
+        else:                                        # refract (vector Snell + TIR)
+            mu = n_prev / n_next
+            cosi = -np.sum(d * N, axis=1)
+            s2 = mu * mu * (1.0 - cosi * cosi)
+            alive = alive & (s2 <= 1.0)
+            cost = np.sqrt(np.clip(1.0 - s2, 0.0, None))
+            dd = mu * d + (mu * cosi - cost)[:, None] * N
         dd /= np.linalg.norm(dd, axis=1, keepdims=True)
-        if surf.semi_dia > 0:
+        if surf.semi_dia > 0:                        # aperture is in the element's own frame
             alive = alive & (np.hypot(Q[:, 0], Q[:, 1]) <= surf.semi_dia + 1e-9)
         if i == last:
             xp, yp = Q[:, 0].copy(), Q[:, 1].copy()
-        path.append(Q.copy())
         P, d, n_prev = Q, dd, n_next
+        if pert is not None:                         # back out to the global (nominal) frame
+            P, d = out_element(P, d, pert.dec, Rm, piv)
+        path.append(P.copy())
 
     return TraceResult(system, P, d, opl, alive, xp, yp, zvals, path, wl)
 
@@ -81,25 +96,31 @@ def _forward(system, P, d, upto, vignette=False, wl=None):
     P = np.asarray(P, float).copy()
     d = d / np.linalg.norm(d, axis=1, keepdims=True)
     alive = np.ones(len(P), bool)
-    z, zvals = 0.0, []
+    z, zvals, pdir = 0.0, [], 1.0
     for surf in system.surfaces:
         zvals.append(z)
-        z += surf.thickness
+        if surf.is_mirror:
+            pdir = -pdir
+        z += pdir * surf.thickness
     n_prev = 1.0
     for i in range(upto):
         surf = system.surfaces[i]
-        n_next = index(surf.glass, wl)
+        mirror = surf.is_mirror
+        n_next = n_prev if mirror else (index(surf.glass, wl) + surf.dn)
         Q, val, t = surf.intersect(P, d, z0=zvals[i])
         alive = alive & val
         _, gx, gy, _ = surf.sag_grad(Q[:, 0], Q[:, 1])
         N = np.stack([-gx, -gy, np.ones_like(gx)], axis=1)
         N /= np.linalg.norm(N, axis=1, keepdims=True)
         N *= -np.sign(np.sum(d * N, axis=1))[:, None]
-        mu = n_prev / n_next
-        cosi = -np.sum(d * N, axis=1)
-        s2 = mu * mu * (1.0 - cosi * cosi)
-        cost = np.sqrt(np.clip(1.0 - s2, 0.0, None))
-        dd = mu * d + (mu * cosi - cost)[:, None] * N
+        if mirror:
+            dd = d - 2.0 * np.sum(d * N, axis=1)[:, None] * N
+        else:
+            mu = n_prev / n_next
+            cosi = -np.sum(d * N, axis=1)
+            s2 = mu * mu * (1.0 - cosi * cosi)
+            cost = np.sqrt(np.clip(1.0 - s2, 0.0, None))
+            dd = mu * d + (mu * cosi - cost)[:, None] * N
         dd /= np.linalg.norm(dd, axis=1, keepdims=True)
         if vignette and surf.semi_dia > 0:
             alive = alive & (np.hypot(Q[:, 0], Q[:, 1]) <= surf.semi_dia + 1e-9)
@@ -354,7 +375,7 @@ class TraceResult:
     def best_focus(self):
         """Axial plane [mm] minimizing the RMS spot (two-pass scan)."""
         last = self.system.surfaces[-1]
-        c = self.zvals[-1] + last.thickness
+        c = self.system.image_plane_z                        # signed detector plane (mirror-aware)
         half = abs(last.thickness) + 10.0
         z0, _ = self._scan(c - half, c + half, 200)
         w = 2.0 * half / 200.0

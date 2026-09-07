@@ -52,6 +52,7 @@ class System:
                 raise ValueError("weights must match the number of wavelengths")
         self._primary: int = 0
         self.surfaces: List[Surface] = []
+        self.perturbations: list = []                   # element tilt/decenter (tolerancing)
         self.stop: Optional[int] = None                 # 1-indexed; None → resolved default
         self.object_distance: float = float(object_distance)
         self._fields: List[Tuple[float, float]] = []    # empty → default on-axis (0,0)
@@ -261,6 +262,161 @@ class System:
     def bfd(self) -> float:
         """Back focal distance [mm]: last surface vertex to the rear focal point."""
         return self.paraxial().bfd
+
+    def image_distance(self) -> float:
+        """Signed paraxial image distance from the last vertex [mm]: **positive = real**
+        (behind), **negative = virtual** (in front, e.g. a magnifier/eyepiece). Generalises
+        :attr:`bfd` to any object distance; see optray.paraxial.image_distance."""
+        from .paraxial import image_distance
+        return image_distance(self)
+
+    @property
+    def image_plane_z(self) -> float:
+        """Absolute z of the image plane (the detector) [mm] — the signed cumulative of the surface
+        thicknesses, where a mirror flips the propagation sign (so post-mirror thicknesses count
+        backward). This is the single plane analyses evaluate at; place it with :meth:`focus`."""
+        z, pdir = 0.0, 1.0
+        for s in self.surfaces:
+            if s.is_mirror:
+                pdir = -pdir
+            z += pdir * s.thickness
+        return float(z)
+
+    def focus(self, criterion: str = "rms_spot", n_rays: int = 1500, margin=None):
+        """Quick-Focus — set the last surface's thickness so the **image plane** sits at the
+        field-averaged best focus (like Zemax's Quick Focus).
+
+        Paraxial-seeded (``image_distance()`` — computed from the lens, not the current
+        thickness) then **real-ray refined** by minimizing the field-weighted-RMS of
+        ``criterion`` (``"rms_spot"`` default, or ``"rms_waves"``) over all fields. Robust
+        regardless of the starting thickness. Mutates the last thickness; returns ``self``.
+        """
+        import numpy as np
+        from scipy.optimize import minimize_scalar
+        from .sources import Pupil
+        if criterion not in ("rms_spot", "rms_waves"):
+            raise ValueError("criterion must be 'rms_spot' or 'rms_waves'")
+        res = self.trace(Pupil(n_rays=n_rays))
+        rs = [(r.primary if hasattr(r, "primary") else r) for r in [res[i] for i in range(len(res))]]
+        last_vertex = rs[0].zvals[-1]
+        z0 = last_vertex + self.image_distance()                 # paraxial seed (from the lens)
+        if margin is None:
+            margin = max(5.0, 0.15 * abs(self.image_distance()))
+
+        def merit(z):
+            if criterion == "rms_spot":
+                vals = [r._spot_rms_at(z)[0] * 1e3 for r in rs]
+            else:
+                vals = [r.rms_waves_at(z) for r in rs]
+            return float(np.sqrt(np.mean(np.square(vals))))       # field-weighted (equal) RMS
+
+        zbest = float(minimize_scalar(merit, bounds=(z0 - margin, z0 + margin),
+                                      method="bounded").x)
+        pdir = 1.0                                                # last gap's propagation sign
+        for s in self.surfaces:
+            if s.is_mirror:
+                pdir = -pdir
+        self.surfaces[-1].thickness = (zbest - last_vertex) / pdir
+        return self
+
+    @property
+    def fnumber(self) -> float:
+        """Focal ratio (f/#) = |EFL| / entrance-pupil diameter (object at infinity). Always
+        positive (the magnitude), so it is meaningful for reflective systems where EFL is signed."""
+        return abs(self.efl) / self.epd()
+
+    def lagrange_invariant(self) -> float:
+        """Paraxial Smith–Helmholtz / optical (Lagrange) invariant at the max field —
+        the étendue linking aperture and field; see optray.paraxial.lagrange_invariant."""
+        from .paraxial import lagrange_invariant
+        return lagrange_invariant(self)
+
+    def tilt_decenter(self, first, last, dx=0.0, dy=0.0, dz=0.0, tilt=(0.0, 0.0, 0.0)):
+        """Tilt/decenter an element (surfaces ``first..last``, 1-indexed inclusive) as a
+        rigid body about its first-surface vertex, returning to the nominal axis afterward
+        (the "decenter-and-return" mode used for tolerancing).
+
+        ``dx, dy, dz`` in mm; ``tilt=(tx, ty, tz)`` in **degrees** (applied X→Y→Z).
+        Returns an :class:`~optray.coordbreak.ElementPerturbation` handle you can update
+        in place (``.set(tx=…)``) and re-trace — the basis of sensitivity / Monte-Carlo
+        tolerancing. Downstream surfaces are unaffected.
+
+        Calling this again on the **same element** (same ``first, last``) **merges** — the
+        element accumulates *both* perturbations (e.g. a tilt then a decenter give an element
+        that is both tilted and decentered). Use :meth:`clear_perturbations` to reset.
+        """
+        from .coordbreak import ElementPerturbation
+        tx, ty, tz = tilt
+        first, last = int(first), int(last)
+        for p in self.perturbations:                    # merge onto the same element
+            if p.first == first and p.last == last:
+                p.set(dx=p.dx + dx, dy=p.dy + dy, dz=p.dz + dz,
+                      tx=p.tx + tx, ty=p.ty + ty, tz=p.tz + tz)
+                return p
+        p = ElementPerturbation(first, last, dx, dy, dz, tx, ty, tz)
+        self.perturbations.append(p)
+        return p
+
+    def clear_perturbations(self):
+        """Remove all element tilt/decenter perturbations, returning the system to nominal
+        alignment (the surface prescription is untouched). Returns ``self`` so you can reuse
+        the same lens object for a fresh perturbation experiment."""
+        self.perturbations.clear()
+        return self
+
+    def clear_surfaces(self):
+        """Remove **all surfaces** (plus the stop and any tilt/decenter perturbations, which
+        reference surface indices), so you can rebuild a brand-new lens on the *same* System
+        object via :meth:`add`. The environment set on the constructor — wavelength, object
+        distance, field_type — and the fields are **kept**; reassign ``ot.System(...)`` if you
+        want to change those too. Returns ``self`` so calls can be chained."""
+        self.surfaces.clear()
+        self.stop = None
+        self.perturbations.clear()
+        return self
+
+    def sensitivity(self, elements=None, tolerances=None, n_rays=2000, focus="rms_spot",
+                    compensate=None, fab_tolerances=None, spec=None, print_spec=None):
+        """Sensitivity table: perturb each element **alignment** DOF and each surface's
+        **fabrication** DOF (radius/thickness/index) to ±tolerance, recording the worst-across-field
+        change in RMS wavefront / RMS spot / boresight, all at **one fixed detector plane**
+        (``focus`` Quick-Focuses it; ``None`` uses the current plane). Tolerances come from ``spec``
+        (a :class:`~optray.tolerance.ToleranceSpec` — per-surface/element/DOF), the legacy uniform
+        dicts ``tolerances``/``fab_tolerances``, or ``spec="default"`` (the built-in set, printed).
+        ``compensate="focus"`` re-focuses each perturbed case first. See optray.tolerance."""
+        from .tolerance import sensitivity
+        return sensitivity(self, elements, tolerances=tolerances, n_rays=n_rays,
+                           focus=focus, compensate=compensate, fab_tolerances=fab_tolerances,
+                           spec=spec, print_spec=print_spec)
+
+    def montecarlo(self, elements=None, tolerances=None, n_trials=200, distribution="normal",
+                   n_rays=1500, seed=None, focus="rms_spot", compensate=None, fab_tolerances=None,
+                   spec=None, print_spec=None):
+        """Monte-Carlo tolerancing: sample all **alignment** DOFs (from ``elements``) and all
+        applicable **fabrication** DOFs jointly; build/trace `n_trials` perturbed systems and collect
+        worst-field criteria at **one fixed detector plane**. Tolerances come from ``spec`` (a
+        :class:`~optray.tolerance.ToleranceSpec`), the legacy uniform dicts, or ``spec="default"``.
+        ``compensate="focus"`` adds a per-trial back-focus (refocus) compensator; check
+        ``result.focus_travel()`` for its required range. Returns a MonteCarloResult. See
+        optray.tolerance.montecarlo."""
+        from .tolerance import montecarlo
+        return montecarlo(self, elements, tolerances=tolerances, n_trials=n_trials,
+                          distribution=distribution, n_rays=n_rays, seed=seed,
+                          focus=focus, compensate=compensate, fab_tolerances=fab_tolerances,
+                          spec=spec, print_spec=print_spec)
+
+    def inverse_sensitivity(self, elements=None, criterion="rms_waves", limit=0.05, mode="delta",
+                            field="worst", spec=None, tolerances=None, fab_tolerances=None,
+                            focus="rms_spot", n_rays=1200):
+        """Inverse sensitivity / tolerance allocation: for each alignment DOF (per element) and
+        fabrication DOF (per surface), root-find the **loosest tolerance** at which that DOF alone
+        drives `criterion` to `limit` (``mode="delta"`` = allowed change, ``"absolute"`` = max value),
+        evaluated at the single fixed image plane. Returns an InverseSensitivityResult (sortable
+        tightest-first, with `.report()`). See optray.tolerance.inverse_sensitivity."""
+        from .tolerance import inverse_sensitivity
+        return inverse_sensitivity(self, elements, criterion=criterion, limit=limit, mode=mode,
+                                   field=field, spec=spec, tolerances=tolerances,
+                                   fab_tolerances=fab_tolerances, focus=focus, n_rays=n_rays)
 
     def chromatic_focal_shift(self, plot=True):
         """Paraxial focal plane vs wavelength — axial colour (a first-order property,

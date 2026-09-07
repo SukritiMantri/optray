@@ -7,6 +7,8 @@ from .surface import Surface
 from .system import System
 from .sources import PointSource, Collimated, Pupil
 from .physicaloptics import GaussianMode
+from .tolerance import ToleranceSpec, Criterion
 
-__all__ = ["System", "Surface", "PointSource", "Collimated", "Pupil", "GaussianMode"]
-__version__ = "0.2.0.dev1"
+__all__ = ["System", "Surface", "PointSource", "Collimated", "Pupil", "GaussianMode",
+           "ToleranceSpec", "Criterion"]
+__version__ = "0.3.0.dev1"

@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "optray"
-version = "0.2.0.dev1"
-description = "An exact, thick-lens, non-paraxial sequential optical ray tracer with off-axis field analysis, polychromatic tracing, physical-optics PSF/MTF, Zernike decomposition, and constrained optimization."
+version = "0.3.0.dev1"
+description = "An exact, thick-lens, non-paraxial sequential optical ray tracer — refractive and reflective systems — with off-axis field analysis, polychromatic tracing, physical-optics PSF/MTF, Zernike decomposition, constrained optimization, and a manufacturing tolerancing suite (sensitivity + Monte-Carlo yield)."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "Sukriti Mantri" }]
-keywords = ["optics", "ray tracing", "lens design", "wavefront", "aberrations", "PSF", "MTF", "Zernike"]
+keywords = ["optics", "ray tracing", "lens design", "optical design", "wavefront", "aberrations", "PSF", "MTF", "Zernike", "tolerancing", "Monte Carlo", "mirror"]
 dependencies = ["numpy>=1.21", "scipy>=1.7", "matplotlib>=3.4"]
 classifiers = [
     "Development Status :: 3 - Alpha",

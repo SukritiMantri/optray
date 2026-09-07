@@ -32,6 +32,13 @@ class Surface:
     asph: List[float] = field(default_factory=list)
     kind: str = "sphere"
     name: str = ""
+    dn: float = 0.0        # refractive-index offset Δn added to the catalog value (melt/index tolerance)
+
+    @property
+    def is_mirror(self) -> bool:
+        """True if this is a reflective surface (``glass="mirror"``) — the ray reflects instead of
+        refracting and the medium is unchanged (propagation reverses)."""
+        return isinstance(self.glass, str) and self.glass.strip().lower() in ("mirror", "mir")
 
     @property
     def c(self) -> float:
