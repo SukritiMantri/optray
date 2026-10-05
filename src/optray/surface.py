@@ -33,6 +33,9 @@ class Surface:
     kind: str = "sphere"
     name: str = ""
     dn: float = 0.0        # refractive-index offset Δn added to the catalog value (melt/index tolerance)
+    metal: str = ""        # for a mirror: metal name in coatings.METALS → real reflectance ('' = ideal 100%)
+    coating: object = None # optional coatings.Coating (thin-film stack) on a refracting surface (v0.4 tier 2)
+    jones: object = None   # optional coatings.JonesElement (polarizer/waveplate/2x2) — ideal element (v0.4 tier 3)
 
     @property
     def is_mirror(self) -> bool:

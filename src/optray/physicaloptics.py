@@ -53,7 +53,12 @@ def _focal_field(result, Nf=201, window_factor=16):
     x, y, Wt = xp * 1e-3, yp * 1e-3, Wwaves * lam                     # m (waves -> metres)
     wcx = max(np.abs(x).max(), 1e-9)
     wcy = max(np.abs(y).max(), 1e-9)
-    A = np.exp(-(x ** 2 / wcx ** 2 + y ** 2 / wcy ** 2))              # imposed apodization
+    A = np.exp(-(x ** 2 / wcx ** 2 + y ** 2 / wcy ** 2))              # imposed (soft-edge) apodization
+    if getattr(result, "E", None) is not None:                       # v0.4: Fresnel/coating apodization
+        Ei = result.E[:, al, :]                                      # (K, n_alive, 3) carried field
+        amp = np.sqrt(np.mean(np.sum(np.abs(Ei) ** 2, axis=-1), axis=0))   # per-ray amplitude √power
+        if amp.max() > 0:
+            A = A * (amp / amp.max())                                # dim edge/high-AOI rays
     R = (zf - z_pupil) * 1e-3                                         # exit pupil -> focus [m]
     k = 2 * np.pi / lam
     na = max(result.image_na(), 1e-6)
@@ -84,6 +89,80 @@ def _plot_psf(p: PSF):
     plt.colorbar(im, ax=ax, label="norm. intensity")
     ax.set_xlabel("x (µm)"); ax.set_ylabel("y (µm)")
     ax.set_title(f"PSF — Strehl {p.strehl:.3f}")
+    plt.tight_layout(); plt.show()
+    return fig
+
+
+@dataclass
+class VectorPSF:
+    """Polarization-resolved (vector) PSF at best focus: the total focal intensity plus the two
+    transverse-component PSFs, and a Strehl referenced to the unaberrated, uniformly-polarized ideal."""
+    intensity: np.ndarray   # total normalized focal intensity (peak = 1), [x, y]
+    ix: np.ndarray          # |Ex|² contribution (normalized to the total peak)
+    iy: np.ndarray          # |Ey|² contribution
+    axis_um: np.ndarray
+    strehl: float           # includes both wavefront AND polarization aberration
+
+    def plot(self):
+        return _plot_vector_psf(self)
+
+
+def _vector_focal(result, Nf=201, window_factor=16):
+    """Vector focal field: diffract the transverse field components (Ex, Ey) separately and sum
+    intensities (incoherently over input states). Returns (I_total, Ix, Iy, peak_ref, f)."""
+    if result.E is None:
+        raise RuntimeError("vector_psf needs a polarization trace (polarization=... on the source)")
+    al = result.alive
+    zf = result.best_focus
+    xp, yp, Wwaves = result._opd_waves(zf)
+    _, _, z_pupil = result._pupil_coords(al)
+    lam = result.wavelength_nm * 1e-9
+    x, y, Wt = xp * 1e-3, yp * 1e-3, Wwaves * lam
+    wcx = max(np.abs(x).max(), 1e-9); wcy = max(np.abs(y).max(), 1e-9)
+    window = np.exp(-(x ** 2 / wcx ** 2 + y ** 2 / wcy ** 2))
+    R = (zf - z_pupil) * 1e-3
+    k = 2 * np.pi / lam
+    na = max(result.image_na(), 1e-6)
+    fwin = window_factor * (0.61 * lam / na)
+    f = (np.arange(Nf) - Nf // 2) * (fwin / Nf)
+    Mx = np.exp(-1j * k * np.outer(f, x) / R)
+    My = np.exp(-1j * k * np.outer(f, y) / R)
+    ph = window * np.exp(1j * k * Wt)                                # window + geometric OPD (per ray)
+    Ef = result.E[:, al, :]                                         # (K, n, 3)
+    K = Ef.shape[0]
+    Ix = np.zeros((Nf, Nf)); Iy = np.zeros((Nf, Nf))
+    for kk in range(K):
+        Ix += np.abs((Mx * (ph * Ef[kk, :, 0])) @ My.T) ** 2        # x-component focal intensity
+        Iy += np.abs((Mx * (ph * Ef[kk, :, 1])) @ My.T) ** 2        # y-component
+    Ix /= K; Iy /= K
+    amp = np.sqrt(np.mean(np.sum(np.abs(Ef) ** 2, axis=-1), axis=0))   # per-ray field magnitude
+    E0 = (Mx * (window * amp)) @ My.T                              # unaberrated, uniformly-polarized ideal
+    peak_ref = float((np.abs(E0) ** 2).max())
+    return Ix + Iy, Ix, Iy, peak_ref, f
+
+
+def vector_psf(result, plot=True, Nf=201) -> VectorPSF:
+    """Polarization-resolved (vector) PSF — diffract each transverse field component and sum, so
+    polarization variation across the pupil (polarization aberration) affects the focal spot. Needs a
+    polarization trace. Strehl is referenced to the unaberrated, uniformly-polarized ideal (so it
+    includes both wavefront and polarization aberration)."""
+    I, Ix, Iy, peak_ref, f = _vector_focal(result, Nf)
+    strehl = float(I.max() / peak_ref) if peak_ref > 0 else 0.0
+    pk = I.max() if I.max() > 0 else 1.0
+    obj = VectorPSF(I / pk, Ix / pk, Iy / pk, f * 1e6, strehl)
+    if plot:
+        _plot_vector_psf(obj)
+    return obj
+
+
+def _plot_vector_psf(p: VectorPSF):
+    fig, ax = plt.subplots(1, 3, figsize=(11.0, 3.6))
+    lo, hi = float(p.axis_um.min()), float(p.axis_um.max())
+    for a, img, title in ((ax[0], p.intensity, f"total — Strehl {p.strehl:.3f}"),
+                          (ax[1], p.ix, "|Ex|²"), (ax[2], p.iy, "|Ey|²")):
+        im = a.imshow(img.T, extent=[lo, hi, lo, hi], origin="lower", cmap="inferno")
+        plt.colorbar(im, ax=a, shrink=0.8)
+        a.set_xlabel("x (µm)"); a.set_ylabel("y (µm)"); a.set_title(title)
     plt.tight_layout(); plt.show()
     return fig
 

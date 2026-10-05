@@ -8,7 +8,9 @@ from .system import System
 from .sources import PointSource, Collimated, Pupil
 from .physicaloptics import GaussianMode
 from .tolerance import ToleranceSpec, Criterion
+from .coatings import Coating, CoatingSpectrum, JonesElement, Polarizer, Waveplate
 
 __all__ = ["System", "Surface", "PointSource", "Collimated", "Pupil", "GaussianMode",
-           "ToleranceSpec", "Criterion"]
-__version__ = "0.3.0.dev1"
+           "ToleranceSpec", "Criterion", "Coating", "CoatingSpectrum",
+           "JonesElement", "Polarizer", "Waveplate"]
+__version__ = "0.4.0.dev1"

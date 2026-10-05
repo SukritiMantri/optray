@@ -71,14 +71,20 @@ class System:
 
     # --- building ---------------------------------------------------------
     def add(self, radius, thickness, glass="air", semi_dia=0.0,
-            conic=0.0, asph=None, kind="sphere", name="", stop=False) -> "System":
+            conic=0.0, asph=None, kind="sphere", name="", stop=False, metal="", coating=None,
+            jones=None) -> "System":
         """Append a surface. Returns self so calls can be chained.
 
         Pass ``stop=True`` to mark this surface as the aperture stop (sets the
-        single ``System.stop`` index; last one wins).
+        single ``System.stop`` index; last one wins). ``metal`` (for a
+        ``glass="mirror"`` surface) names a metal in ``coatings.METALS`` to give
+        real reflectance + phase; the default ``""`` is an ideal 100% mirror.
+        ``coating`` is an optional :class:`~optray.coatings.Coating` (thin-film stack) on a
+        refracting surface (v0.4 tier 2); ``None`` = bare Fresnel.
         """
         self.surfaces.append(
-            Surface(radius, thickness, glass, semi_dia, conic, asph or [], kind, name)
+            Surface(radius, thickness, glass, semi_dia, conic, asph or [], kind, name,
+                    metal=metal, coating=coating, jones=jones)
         )
         if stop:
             self.stop = len(self.surfaces)              # this surface's 1-index

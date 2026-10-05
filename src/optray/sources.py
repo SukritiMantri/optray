@@ -54,9 +54,13 @@ class Pupil:
 
     n_rays  : rays across the pupil.
     pattern : sampling pattern ('sunflower').
+    polarization : input polarization state to carry (v0.4). ``None`` (default) →
+             polarization OFF (scalar trace, no energy). ``"unpolarized"``,
+             ``"x"``/``"y"``, a linear angle [deg], or ``"circular"``/``"lcp"``/``"rcp"``.
     """
     n_rays: int = 1000
     pattern: str = "sunflower"
+    polarization: object = None
 
 
 @dataclass
@@ -70,6 +74,7 @@ class PointSource(Source):
     object_distance: float
     n_rays: int = 1000
     pattern: str = "sunflower"
+    polarization: object = None
 
     def rays(self, system) -> RayBundle:
         """Seed a diverging cone (half-angle asin(na)) from the on-axis object point."""
@@ -94,6 +99,7 @@ class Collimated(Source):
     diameter: float
     n_rays: int = 1000
     pattern: str = "sunflower"
+    polarization: object = None
 
     def rays(self, system) -> RayBundle:
         """Seed a parallel (collimated) bundle filling `diameter`, travelling +z."""

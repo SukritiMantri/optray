@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import numpy as np
 from .materials import index
+from .coatings import initial_field, apply_surface, METALS
 
 
 def trace(system, source):
@@ -26,14 +27,16 @@ def trace(system, source):
         return _trace_pupil(system, source)
     b = source.rays(system)
     d = b.dir / np.linalg.norm(b.dir, axis=1, keepdims=True)
-    return _trace_bundle(system, b.pos.copy(), d, b.opl.copy(), b.alive.copy())
+    E0 = initial_field(d, getattr(source, "polarization", None))   # None → polarization off
+    return _trace_bundle(system, b.pos.copy(), d, b.opl.copy(), b.alive.copy(), E=E0)
 
 
-def _trace_bundle(system, P, d, opl, alive, wl=None):
+def _trace_bundle(system, P, d, opl, alive, wl=None, E=None):
     """Core sequential trace of an explicit ray bundle → :class:`TraceResult`.
 
     ``wl`` selects the wavelength [nm] to trace at (dispersion); defaults to the
-    system's primary wavelength."""
+    system's primary wavelength. ``E`` is the optional carried polarization field
+    (K, N, 3) complex (v0.4); ``None`` → polarization off (scalar trace, unchanged)."""
     if wl is None:
         wl = system.wavelength_nm
     zvals, z, pdir = [], 0.0, 1.0                   # pdir flips at each mirror (auto-fold, +z→−z)
@@ -45,6 +48,9 @@ def _trace_bundle(system, P, d, opl, alive, wl=None):
 
     from .coordbreak import into_element, out_element
     perts = getattr(system, "perturbations", None) or []
+    if E is not None and perts:                     # polarization + element perturbation: tier-1 gap
+        raise NotImplementedError(
+            "polarization tracing with element tilt/decenter is not supported yet")
     n_prev = 1.0
     xp = yp = None
     last = len(system.surfaces) - 1
@@ -74,6 +80,10 @@ def _trace_bundle(system, P, d, opl, alive, wl=None):
             cost = np.sqrt(np.clip(1.0 - s2, 0.0, None))
             dd = mu * d + (mu * cosi - cost)[:, None] * N
         dd /= np.linalg.norm(dd, axis=1, keepdims=True)
+        if E is not None:                            # carry the polarization field across this surface
+            metal_ri = METALS.get(surf.metal) if (mirror and surf.metal) else None
+            E = apply_surface(E, d, dd, N, n_prev, n_next, mirror, metal_ri,
+                              coating=surf.coating, wl=wl, jones=surf.jones)
         if surf.semi_dia > 0:                        # aperture is in the element's own frame
             alive = alive & (np.hypot(Q[:, 0], Q[:, 1]) <= surf.semi_dia + 1e-9)
         if i == last:
@@ -83,7 +93,7 @@ def _trace_bundle(system, P, d, opl, alive, wl=None):
             P, d = out_element(P, d, pert.dec, Rm, piv)
         path.append(P.copy())
 
-    return TraceResult(system, P, d, opl, alive, xp, yp, zvals, path, wl)
+    return TraceResult(system, P, d, opl, alive, xp, yp, zvals, path, wl, E=E)
 
 
 def _forward(system, P, d, upto, vignette=False, wl=None):
@@ -142,7 +152,8 @@ def _trace_pupil(system, pupil):
         results = []
         for field in system.fields:
             P, d, opl0 = aim.aim_bundle(system, field, pupil.n_rays, pupil.pattern)
-            res = _trace_bundle(system, P, d, opl0, np.ones(len(P), bool))
+            E0 = initial_field(d, getattr(pupil, "polarization", None))
+            res = _trace_bundle(system, P, d, opl0, np.ones(len(P), bool), E=E0)
             _attach_chief(system, res, field, None)
             results.append((tuple(field), res))
         return MultiFieldResult(system, results)
@@ -152,7 +163,8 @@ def _trace_pupil(system, pupil):
         per_wl = []
         for wl in wls:
             P, d, opl0 = aim.aim_bundle(system, field, pupil.n_rays, pupil.pattern, wl=wl)
-            res = _trace_bundle(system, P, d, opl0, np.ones(len(P), bool), wl=wl)
+            E0 = initial_field(d, getattr(pupil, "polarization", None))
+            res = _trace_bundle(system, P, d, opl0, np.ones(len(P), bool), wl=wl, E=E0)
             _attach_chief(system, res, field, wl)
             per_wl.append(res)
         field_results.append((tuple(field), SpectralResult(system, tuple(field), per_wl)))
@@ -203,6 +215,29 @@ class MultiFieldResult:
     def distortion(self, plot=True):
         """Chief-ray distortion vs field (see optray.analyses.distortion)."""
         from . import analyses; return analyses.distortion(self, plot)
+
+    def transmission(self):
+        """Per-field transmission (a value per field). Needs a polarization trace."""
+        return [self[i].transmission() for i in range(len(self))]
+
+    def relative_illumination(self):
+        """Per-field transmission normalized to the first (on-axis) field — the off-axis
+        dimming from Fresnel/coating losses. Needs a polarization trace
+        (``Pupil(..., polarization=...)``)."""
+        import numpy as np
+        T = np.array(self.transmission())
+        return T / T[0]
+
+    def polarization(self, i=0, plot=True):
+        """Diattenuation + retardance pupil maps for field ``i`` (default on-axis). Needs an
+        unpolarized trace (``Pupil(..., polarization="unpolarized")``). See
+        :meth:`TraceResult.polarization`."""
+        return self[i].polarization(plot)
+
+    def vector_psf(self, i=0, plot=True, Nf=201):
+        """Vector (polarization-resolved) PSF for field ``i`` (default on-axis). Needs a polarization
+        trace. See :meth:`TraceResult.vector_psf`."""
+        return self[i].vector_psf(plot, Nf)
 
     def __repr__(self):
         return f"MultiFieldResult(n_fields={len(self.results)})"
@@ -341,7 +376,7 @@ class PolyFieldResult:
 class TraceResult:
     """Output of a trace, and the hub every analysis hangs off."""
 
-    def __init__(self, system, P, d, opl, alive, xp, yp, zvals, path, wavelength_nm=None):
+    def __init__(self, system, P, d, opl, alive, xp, yp, zvals, path, wavelength_nm=None, E=None):
         self.system = system                        # frozen snapshot of the prescription as traced
         self.wavelength_nm = float(wavelength_nm) if wavelength_nm is not None else system.wavelength_nm
         self.P, self.d, self.opl, self.alive = P, d, opl, alive
@@ -350,14 +385,64 @@ class TraceResult:
         self.path = path                            # list of (N,3) positions, one per surface (+start)
         self.chief_dir = None                       # chief-ray direction at the last surface (set by _trace_pupil)
         self.chief_P = None                         # chief-ray position at the last surface
+        self.E = E                                  # carried polarization field (K,N,3) complex, or None (v0.4)
 
     @property
     def n_alive(self):
         """Number of surviving rays (not vignetted or lost to TIR)."""
         return int(self.alive.sum())
 
+    def transmission(self):
+        """Fraction of input power that reaches the image (Fresnel / coating losses),
+        averaged over the surviving pupil rays — a value in ``[0, 1]``.
+
+        Requires a **polarization** trace (pass ``polarization=`` on the source, e.g.
+        ``Collimated(..., polarization="unpolarized")``); each ray is launched with unit
+        input power, so ``|E|²`` at the image *is* the transmitted fraction. For an
+        unpolarized trace the two orthogonal input states are averaged."""
+        if self.E is None:
+            raise RuntimeError(
+                "no polarization field carried — trace with a source polarization, e.g. "
+                "Collimated(..., polarization='unpolarized')")
+        al = self.alive
+        if not al.any():
+            return 0.0
+        power = np.sum(np.abs(self.E[:, al, :]) ** 2, axis=-1)   # (K, n_alive): |E|² per state per ray
+        return float(power.mean())                               # average over input states + pupil
+
+    def throughput(self):
+        """Alias for :meth:`transmission` — the fraction of input power reaching the image. Clearer for
+        reflective / mixed systems, where the surviving power at a mirror is reflectance, not transmittance."""
+        return self.transmission()
+
+    def reflectance(self):
+        """Alias for :meth:`transmission` for a pure-mirror system: the surviving power *is* the reflectivity."""
+        return self.transmission()
+
+    def polarization(self, plot=True):
+        """Polarization pupil maps — **diattenuation** and **retardance** across the pupil, from each
+        ray's 2×2 Jones matrix. Needs an unpolarized trace (``polarization="unpolarized"``): the two
+        orthogonal input states give the Jones matrix. Returns an
+        :class:`~optray.polarization.PolarizationPupil` (``.diattenuation`` / ``.retardance`` per-ray
+        arrays, ``.max_*`` / ``.mean_*`` summaries)."""
+        from .polarization import polarization_pupil, _plot_polarization
+        p = polarization_pupil(self)
+        if plot:
+            _plot_polarization(p)
+        return p
+
+    def vector_psf(self, plot=True, Nf=201):
+        """Polarization-resolved (vector) PSF — each transverse field component diffracted separately
+        and summed, so polarization aberration affects the focal spot. Needs a polarization trace. See
+        :class:`~optray.physicaloptics.VectorPSF`."""
+        from . import physicaloptics as po
+        return po.vector_psf(self, plot, Nf)
+
     def _spot_rms_at(self, zf):
         Pl, dl = self.P[self.alive], self.d[self.alive]
+        if len(Pl) == 0:                                         # no surviving rays → undefined spot
+            e = np.empty(0)
+            return np.inf, e, e
         t = (zf - Pl[:, 2]) / dl[:, 2]
         xf = Pl[:, 0] + dl[:, 0] * t
         yf = Pl[:, 1] + dl[:, 1] * t
@@ -378,6 +463,8 @@ class TraceResult:
         c = self.system.image_plane_z                        # signed detector plane (mirror-aware)
         half = abs(last.thickness) + 10.0
         z0, _ = self._scan(c - half, c + half, 200)
+        if z0 is None:                                       # no surviving rays → fall back to the plane
+            return float(c)
         w = 2.0 * half / 200.0
         z1, _ = self._scan(z0 - 2 * w, z0 + 2 * w, 200)      # ~w/50 resolution
         w2 = 4.0 * w / 200.0

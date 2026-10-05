@@ -1,10 +1,10 @@
 # optray
 
-**An exact, thick-lens, non-paraxial sequential optical ray tracer — with off-axis field analysis, polychromatic tracing, a physical-optics PSF/MTF, Zernike decomposition, constrained optimization, and a full tolerancing stack (sensitivity + Monte-Carlo yield) — written from scratch in Python.**
+**An exact, thick-lens, non-paraxial sequential optical ray tracer — with off-axis field analysis, polychromatic tracing, a physical-optics PSF/MTF, Zernike decomposition, constrained optimization, a full tolerancing stack (sensitivity + Monte-Carlo yield), and thin-film coatings + polarization ray tracing — written from scratch in Python.**
 
-> **Status: v0.3 (pre-1.0, in active development).** The physics engine is validated against Zemax on reference designs; the analysis, optimization, and tolerancing layers are complete and tested (**114 passing tests**). The API is still settling.
+> **Status: v0.4 (pre-1.0, in active development).** The physics engine is validated against Zemax on reference designs; the analysis, optimization, tolerancing, and coatings + polarization layers are complete and tested (**164 passing tests**). The API is still settling.
 
-`optray` traces real, thick lenses with **exact vector Snell refraction** (no paraxial approximation) on **general surfaces** (spherical, conic, even-asphere, cylindrical, flat), across **field and wavelength**, and turns the result into the analyses an optical designer actually uses — spot diagrams, ray/OPD fans, wavefront maps, Zernike coefficients, physical-optics PSF + Strehl, MTF, distortion — plus **constrained optimization** and a **manufacturing tolerancing** suite (alignment + fabrication sensitivity and Monte-Carlo yield with compensators). Built from first principles: the point is to *understand* the physics end-to-end, not just operate a commercial tool.
+`optray` traces real, thick lenses with **exact vector Snell refraction** (no paraxial approximation) on **general surfaces** (spherical, conic, even-asphere, cylindrical, flat), across **field and wavelength**, and turns the result into the analyses an optical designer actually uses — spot diagrams, ray/OPD fans, wavefront maps, Zernike coefficients, physical-optics PSF + Strehl, MTF, distortion — plus **constrained optimization**, a **manufacturing tolerancing** suite (alignment + fabrication sensitivity and Monte-Carlo yield with compensators), and an energy/polarization layer with **multilayer coatings** (Fresnel + transfer-matrix R/T) and **polarization ray tracing** (Jones elements, diattenuation/retardance, vector PSF). Built from first principles: the point is to *understand* the physics end-to-end, not just operate a commercial tool.
 
 ## Quickstart
 
@@ -74,7 +74,35 @@ mc.report([ot.Criterion("wavefront", "rms_waves", 0.1, "delta"),
            ot.Criterion("pointing",  "boresight", 50,  "absolute")])
 ```
 
-## Features (v0.3)
+**Coatings + polarization — energy throughput, R/T spectra, and polarization state:**
+
+```python
+import optray as ot
+
+# AR-coat a singlet and read system transmission (needs an energy/polarization trace)
+ar   = ot.Coating([("MgF2", 0.25)], design_nm=550.0)        # quarter-wave MgF2 AR
+lens = ot.System(wavelength_nm=587.6)
+lens.add(radius=60,  thickness=4,  glass="N-BK7", semi_dia=10, stop=True, coating=ar)
+lens.add(radius=-60, thickness=95, glass="air",   semi_dia=10, coating=ar)
+lens.add_field(0)
+
+res = lens.trace(ot.Pupil(n_rays=1000, polarization="unpolarized"))
+print(res[0].transmission())        # throughput incl. Fresnel/coating losses (~0.97)
+
+ar.spectrum(n_sub=1.5168).plot()    # R/T of the coating vs wavelength (the AR dip)
+
+# polarization elements + per-ray pupil analysis
+wp = ot.System(587.6)
+wp.add(radius=float("inf"), thickness=2,  glass="air", semi_dia=10, stop=True,
+       jones=ot.Waveplate(0.25, 45))                        # quarter-wave plate at 45°
+wp.add(radius=float("inf"), thickness=10, glass="air", semi_dia=10)
+wp.add_field(0)
+r = wp.trace(ot.Pupil(n_rays=400, polarization="unpolarized"))
+r[0].polarization()                 # diattenuation + retardance pupil maps
+r[0].vector_psf()                   # polarization-resolved (vector) PSF
+```
+
+## Features (v0.4)
 
 - **Exact non-paraxial** sequential ray trace (vector Snell + TIR), 3-D, multi-element.
 - **General surfaces:** sphere / conic / even-asphere (A₄/A₆/A₈) / cylinder / flat.
@@ -92,11 +120,15 @@ mc.report([ot.Criterion("wavefront", "rms_waves", 0.1, "delta"),
   - **`ToleranceSpec`** — per-surface / per-element / per-DOF tolerances (not one global value): uniform, built-in realistic defaults (printed when used), or targeted overrides. Radius as an absolute ΔR **or** a % of \|R\| (test-plate) → per-surface ΔR.
   - **Acceptance criteria + yield** — a spec sheet of named `Criterion`s (metric + limit + absolute/degradation mode); `yield_against` reports each criterion's yield **and** the combined all-pass yield (computed per-trial, so correlated failures are handled).
   - **Inverse sensitivity** — the tolerance *budget*: for each DOF, the loosest tolerance before it alone hits your degradation limit (`mode="delta"` / `"absolute"`), found by per-DOF root-find and ranked tightest-first.
+- **Coatings + polarization** (opt-in — pass `polarization=` on the source; off by default, so geometry is unchanged):
+  - **Energy / throughput** — each ray carries a flux-normalized 3-D **E-field**, so `transmission()` / `reflectance()` / `throughput()` report real system efficiency and the PSF is Fresnel-apodized; `relative_illumination()` gives off-axis dimming.
+  - **Multilayer coatings** — `ot.Coating(layers, design_nm)` with a transfer-matrix (characteristic-matrix) R/T computation on refracting surfaces **and** mirrors: AR coatings, dielectric **HR** stacks, beamsplitters; `Coating.spectrum()` / `spectrum_vs_angle()` plot R/T vs wavelength and angle. Real **metal mirrors** (`metal="Al"/"Ag"/"Au"`) with complex-index reflectance.
+  - **Polarization ray tracing** — idealized **Jones elements** (`ot.Polarizer`, `ot.Waveplate`, `ot.JonesElement`), per-ray **diattenuation / retardance** pupil maps (`res.polarization()`), and a polarization-resolved **vector PSF** (`res.vector_psf()`).
 - Immutable, self-contained trace **results** (each carries its own system snapshot and wavelength).
 
-## Roadmap (v0.4+)
+## Roadmap (v0.5+)
 
-Optical coatings (Fresnel thin-film transmission/reflectance) and **polarization** ray tracing; **ghost / double-bounce** analysis; a **propagating coordinate break** (tilted / folded / off-axis systems, building on the mirror support); general multi-DOF compensators and an MTF tolerancing criterion; a damped-least-squares optimizer with an operand/merit system; Zemax `.zmx` import; YAML/JSON save-load; a larger glass catalog.
+**Ghost / double-bounce** stray-light analysis (enumerated reflection paths weighted by the coating reflectance); a **propagating coordinate break** (tilted / folded / off-axis systems, building on the mirror support); general multi-DOF compensators and an MTF tolerancing criterion; a damped-least-squares optimizer with an operand/merit-function system; dispersive coating `n(λ)`; Zemax `.zmx` import; YAML/JSON save-load; a larger glass catalog. (Longer term: a non-sequential engine for illumination and scatter-based stray light.)
 
 ## Install
 
