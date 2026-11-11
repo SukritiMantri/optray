@@ -6,7 +6,63 @@ convention so the transfer step is index-correct.
 """
 from __future__ import annotations
 from dataclasses import dataclass
+import numpy as np
 from .materials import index
+
+
+class ABCD:
+    """Element **ABCD ray-transfer matrices** — each method returns a 2×2 numpy array.
+
+    Textbook real-angle ``(y, u)`` convention (height [mm], slope [rad]): free space is index-free
+    ``[[1,t],[0,1]]`` and a refraction carries the index step. At air boundaries (n=1) this equals the
+    reduced (y, n·u) convention optray uses internally, so a full air→air system matrix is identical
+    either way — and is the matrix Gaussian-beam ``q`` propagation uses. Compose with ``@`` (rightmost
+    element first, i.e. the one the ray reaches first): ``M = ABCD.refraction(...) @ ABCD.free_space(...)``.
+    For a whole built system use :meth:`System.abcd`."""
+
+    @staticmethod
+    def free_space(t: float) -> np.ndarray:
+        """Propagation over axial distance ``t`` [mm]:  ``[[1, t], [0, 1]]`` (any medium)."""
+        return np.array([[1.0, float(t)], [0.0, 1.0]])
+
+    @staticmethod
+    def thin_lens(f: float) -> np.ndarray:
+        """Thin lens of focal length ``f`` [mm]:  ``[[1, 0], [-1/f, 1]]``."""
+        return np.array([[1.0, 0.0], [-1.0 / float(f), 1.0]])
+
+    @staticmethod
+    def refraction(R, n1: float, n2: float) -> np.ndarray:
+        """Refraction at a surface of radius ``R`` [mm], medium ``n1`` -> ``n2``:
+        ``[[1, 0], [-(n2-n1)/(n2·R), n1/n2]]``. ``R=inf`` or ``0`` -> flat (no power)."""
+        c = 0.0 if (R == 0 or np.isinf(R)) else 1.0 / float(R)
+        return np.array([[1.0, 0.0], [-(n2 - n1) * c / n2, n1 / n2]])
+
+
+def abcd(system, wl=None, first: int = 1, last=None) -> np.ndarray:
+    """System ABCD matrix (textbook real-angle ``(y, u)`` convention), per wavelength.
+
+    Built from the **real thick surfaces**: refraction at each surface × free-space through each
+    internal gap/thickness, from just before surface ``first`` to just after surface ``last``
+    (1-indexed), **excluding** the gap after ``last`` (add ``free_space`` for the output/object
+    spaces yourself). Default is the whole system (``first=1``, ``last=N``). For object & image in
+    air this is the standard ABCD that drives Gaussian-beam ``q`` propagation, and EFL = −1/C.
+    Refracting systems only (no mirror) in this version."""
+    surfaces = system.surfaces
+    wl = system.wavelength_nm if wl is None else wl
+    N = len(surfaces)
+    last = N if last is None else int(last)
+    if any(getattr(s, "is_mirror", False) for s in surfaces[first - 1:last]):
+        raise NotImplementedError("abcd() supports refracting systems only (no mirror) in this version")
+    M = np.eye(2)
+    n_before = 1.0 if first == 1 else (index(surfaces[first - 2].glass, wl) + surfaces[first - 2].dn)
+    for i in range(first - 1, last):                 # 0-indexed surfaces
+        s = surfaces[i]
+        n_after = index(s.glass, wl) + s.dn
+        M = np.array([[1.0, 0.0], [-(n_after - n_before) * s.c / n_after, n_before / n_after]]) @ M
+        if i < last - 1:                             # propagate to the next surface (skip gap after `last`)
+            M = ABCD.free_space(s.thickness) @ M
+        n_before = n_after
+    return M
 
 
 def _n_after_seq(surfaces, wl):

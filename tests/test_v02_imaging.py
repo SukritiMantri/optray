@@ -87,3 +87,18 @@ def test_offaxis_psf_recenters():
     s_off = res[1].psf(plot=False).strehl
     assert s_on > 0.8
     assert s_off > 0.8                                # was ~0.003 before the re-centering fix
+
+
+def test_mtf_plane_argument():
+    """mtf(plane=z) evaluates off the field's best focus: equals the default at best focus,
+    and degrades the MTF at a defocused plane (what a flat sensor sees on a curved field)."""
+    res = _finite_singlet(semi_dia=3.0).trace(ot.Pupil(n_rays=3000))
+    tr = res[1].primary if hasattr(res[1], "primary") else res[1]
+    zf = tr.best_focus
+    nyq = 80.0
+    m_best = tr.mtf(plot=False)                        # default (own best focus)
+    m_same = tr.mtf(plot=False, plane=zf)             # explicit best focus -> identical
+    m_defoc = tr.mtf(plot=False, plane=zf + 0.5)      # 0.5 mm defocus -> worse
+    at = lambda m: float(np.interp(nyq, m.freq, m.tangential))
+    assert np.isclose(at(m_best), at(m_same), atol=1e-6)
+    assert at(m_defoc) < at(m_best) - 1e-3

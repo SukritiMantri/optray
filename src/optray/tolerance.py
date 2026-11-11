@@ -25,7 +25,8 @@ import numpy as np
 
 DEFAULT_TOLERANCES = {"tx": 0.1, "ty": 0.1, "dx": 0.02, "dy": 0.02, "dz": 0.02}
 _DOFS = ["tx", "ty", "dx", "dy", "dz"]
-_CRIT = {"rms_waves": "d_rms_waves", "rms_spot": "d_rms_spot_um", "boresight": "boresight_um"}
+_CRIT = {"rms_waves": "d_rms_waves", "rms_spot": "d_rms_spot_um",
+         "divergence": "d_divergence", "boresight": "boresight_um"}
 
 # Fabrication (manufacturing) tolerances — perturb the PRESCRIPTION itself (not alignment):
 #   radius    : ΔR   [mm]  on curved surfaces
@@ -202,16 +203,21 @@ def _coerce_spec(spec, tolerances, fab_tolerances):
 
 
 def _per_field(system, n_rays, z_det):
-    """Per-field (rms_waves, rms_spot_um, x, y) at the **fixed detector plane** ``z_det``
-    (one physical image plane for all fields, not per-field best focus)."""
+    """Per-field ``(rms_waves, spot, divergence_mrad, x, y)`` at the **fixed detector plane** ``z_det``
+    (one physical image plane for all fields, not per-field best focus). ``spot`` is the **angular**
+    RMS spot [mrad] for an **afocal** system (there is no focus, so the positional spot is just the
+    beam footprint) and the positional RMS spot [µm] otherwise."""
     from .sources import Pupil
+    afocal = bool(getattr(system, "afocal", False))
     res = system.trace(Pupil(n_rays=n_rays))
     out = []
     for i in range(len(res)):
         r = res[i]
         r = r.primary if hasattr(r, "primary") else r
-        spot, xf, yf = r._spot_rms_at(z_det)
-        out.append((r.rms_waves_at(z_det), float(spot * 1e3), float(xf.mean()), float(yf.mean())))
+        spot_pos, xf, yf = r._spot_rms_at(z_det)
+        spot = r.rms_spot_mrad if afocal else float(spot_pos * 1e3)
+        out.append((r.rms_waves_at(z_det), float(spot), float(r.divergence_mrad()),
+                    float(xf.mean()), float(yf.mean())))
     return out
 
 
@@ -244,18 +250,21 @@ class SensitivityRow:
     dof: str
     tol: float
     d_rms_waves: float
-    d_rms_spot_um: float
+    d_rms_spot_um: float          # [µm] positional, or [mrad] angular for an afocal system
+    d_divergence: float           # [mrad] change in output divergence
     boresight_um: float
     d_rms_waves_by_field: tuple = ()
     d_rms_spot_um_by_field: tuple = ()
+    d_divergence_by_field: tuple = ()
     boresight_um_by_field: tuple = ()
 
 
 @dataclass
 class SensitivityResult:
-    nominal: list                       # per-field (rms_waves, rms_spot_um, x, y)
+    nominal: list                       # per-field (rms_waves, spot, divergence, x, y)
     rows: List[SensitivityRow]
     tolerances: dict
+    afocal: bool = False                # spot column is mrad (angular) when afocal, else µm
 
     def sorted_by(self, criterion="boresight", field="worst"):
         """Rows sorted by a criterion (largest first). ``field`` = "worst" (default) or an
@@ -270,13 +279,14 @@ class SensitivityResult:
         return sorted(self.rows, key=lambda r: -key(r))
 
     def __repr__(self):
+        su = "mrad" if self.afocal else "um"
         w = ["SensitivityResult — worst-field change per DOF at ±tolerance:",
-             "  %-9s %-4s %-8s %-11s %-13s %-12s"
-             % ("elem", "dof", "tol", "dRMSwave", "dRMSspot[um]", "boresight[um]")]
+             "  %-9s %-10s %-8s %-11s %-14s %-13s %-12s"
+             % ("elem", "dof", "tol", "dRMSwave", "dRMSspot[%s]" % su, "dDiverg[mrad]", "boresight[um]")]
         for r in self.rows:
-            w.append("  %-9s %-4s %-8.3g %-11.4f %-13.3f %-12.2f"
+            w.append("  %-9s %-10s %-8.3g %-11.4f %-14.4f %-13.4f %-12.2f"
                      % (str(r.element), r.dof, r.tol, r.d_rms_waves,
-                        r.d_rms_spot_um, r.boresight_um))
+                        r.d_rms_spot_um, r.d_divergence, r.boresight_um))
         return "\n".join(w)
 
     def tornado(self, criterion="boresight", field="worst", ax=None):
@@ -299,7 +309,7 @@ class SensitivityResult:
 def _sens_row(base, perturb, tolval, n_rays, z_det, compensate, comp_crit, nominal, nf, element, dof):
     """Perturb ±tolval (via ``perturb(system, value)``), score vs nominal at the fixed plane
     (or a per-case refocus), and build one :class:`SensitivityRow` (worst-field + per-field)."""
-    dW = np.zeros(nf); dS = np.zeros(nf); dB = np.zeros(nf)
+    dW = np.zeros(nf); dS = np.zeros(nf); dD = np.zeros(nf); dB = np.zeros(nf)
     for sgn in (+1, -1):
         s = copy.deepcopy(base)
         perturb(s, sgn * tolval)
@@ -307,13 +317,14 @@ def _sens_row(base, perturb, tolval, n_rays, z_det, compensate, comp_crit, nomin
             s.focus(comp_crit, n_rays=n_rays); z_eval = s.image_plane_z
         else:
             z_eval = z_det
-        for i, ((rw0, rs0, x0, y0), (rw, rs, x, y)) in enumerate(zip(nominal, _per_field(s, n_rays, z_eval))):
+        for i, ((rw0, rs0, dv0, x0, y0), (rw, rs, dv, x, y)) in enumerate(zip(nominal, _per_field(s, n_rays, z_eval))):
             dW[i] = max(dW[i], abs(rw - rw0))
             dS[i] = max(dS[i], abs(rs - rs0))
+            dD[i] = max(dD[i], abs(dv - dv0))
             dB[i] = max(dB[i], float(np.hypot(x - x0, y - y0) * 1e3))
     return SensitivityRow(element, dof, tolval,
-                          float(dW.max()), float(dS.max()), float(dB.max()),
-                          tuple(dW), tuple(dS), tuple(dB))
+                          float(dW.max()), float(dS.max()), float(dD.max()), float(dB.max()),
+                          tuple(dW), tuple(dS), tuple(dD), tuple(dB))
 
 
 def _spec_summary(spec):
@@ -362,7 +373,7 @@ def sensitivity(system, elements=None, tolerances: Optional[dict] = None, n_rays
                 rows.append(_sens_row(base, lambda s, v, i=i, dof=dof: _apply_fab(s, i, dof, v),
                                       tv, n_rays, z_det, compensate, comp_crit,
                                       nominal, nf, (i + 1, i + 1), dof))
-    return SensitivityResult(nominal, rows, _spec_summary(spec))
+    return SensitivityResult(nominal, rows, _spec_summary(spec), bool(getattr(system, "afocal", False)))
 
 
 # ───────────────────────── Monte-Carlo ─────────────────────────
@@ -383,7 +394,9 @@ def _sample(rng, t, distribution):
 class Criterion:
     """One acceptance criterion for a tolerancing yield — a named metric + pass/fail limit.
 
-    ``metric``  : "rms_waves" | "rms_spot" | "boresight".
+    ``metric``  : "rms_waves" | "rms_spot" | "divergence" | "boresight". (For an afocal system
+                  ``rms_spot`` is the **angular** RMS spot [mrad]; ``divergence`` is the output
+                  collimation error [mrad].)
     ``limit``   : the threshold a build must meet (``<=`` limit to pass).
     ``mode``    : "absolute" (value ≤ limit) or "delta" (value − nominal ≤ limit, a degradation budget).
     ``field``   : "worst" (across all fields) or a field index.
@@ -400,9 +413,10 @@ class Criterion:
 class MonteCarloResult:
     """N-trial Monte-Carlo yield. The three criterion arrays are **(n_trials, n_fields)** —
     per field — so you can view the worst field (default) or a specific one."""
-    nominal: list                       # per-field (rms_waves, rms_spot_um, x, y)
+    nominal: list                       # per-field (rms_waves, spot, divergence, x, y)
     rms_waves: np.ndarray               # (n_trials, n_fields)
-    rms_spot_um: np.ndarray
+    rms_spot_um: np.ndarray             # [µm], or [mrad] angular spot when afocal
+    divergence: np.ndarray              # [mrad] output divergence
     boresight_um: np.ndarray
     n_trials: int
     distribution: str
@@ -410,6 +424,7 @@ class MonteCarloResult:
     compensate: Optional[str] = None    # None or "focus" (per-trial refocus compensator)
     compensator: Optional[np.ndarray] = None   # (n_trials,) back-focus shift [mm] if compensated
     fab_tolerances: Optional[dict] = None      # fabrication tolerances used (None if alignment-only)
+    afocal: bool = False                       # spot/criteria angular (mrad) when afocal
 
     def focus_travel(self):
         """Back-focus compensator travel across trials [mm] — ``min``, ``max``, ``rms`` and
@@ -425,14 +440,13 @@ class MonteCarloResult:
 
     def _arr2d(self, criterion):
         return {"rms_waves": self.rms_waves, "rms_spot": self.rms_spot_um,
-                "boresight": self.boresight_um}[criterion]
+                "divergence": self.divergence, "boresight": self.boresight_um}[criterion]
 
     def _nominal_of(self, criterion):
-        if criterion == "rms_waves":
-            return np.array([n[0] for n in self.nominal])
-        if criterion == "rms_spot":
-            return np.array([n[1] for n in self.nominal])
-        return np.zeros(len(self.nominal))          # boresight nominal is 0 (shift from nominal)
+        idx = {"rms_waves": 0, "rms_spot": 1, "divergence": 2}.get(criterion)
+        if idx is None:
+            return np.zeros(len(self.nominal))      # boresight nominal is 0 (shift from nominal)
+        return np.array([n[idx] for n in self.nominal])
 
     def _metric(self, criterion, field="worst", mode="absolute"):
         """Per-trial (n_trials,) values: absolute, or delta = value - nominal (degradation),
@@ -549,9 +563,9 @@ def montecarlo(system, elements=None, tolerances: Optional[dict] = None, n_trial
     rng = np.random.default_rng(seed)
     base, z_det = _focused_base(system, focus)
     nominal = _per_field(base, n_rays, z_det)
-    nom_x = np.array([n[2] for n in nominal])
-    nom_y = np.array([n[3] for n in nominal])
-    RW, RS, BS, COMP = [], [], [], []
+    nom_x = np.array([n[3] for n in nominal])
+    nom_y = np.array([n[4] for n in nominal])
+    RW, RS, DV, BS, COMP = [], [], [], [], []
     for _ in range(n_trials):
         s = copy.deepcopy(base)
         for (f, l) in elements:                         # alignment perturbations (per element)
@@ -575,13 +589,15 @@ def montecarlo(system, elements=None, tolerances: Optional[dict] = None, n_trial
         pert = _per_field(s, n_rays, z_eval)
         RW.append([p[0] for p in pert])
         RS.append([p[1] for p in pert])
-        BS.append([float(np.hypot(p[2] - nx, p[3] - ny) * 1e3)
+        DV.append([p[2] for p in pert])
+        BS.append([float(np.hypot(p[3] - nx, p[4] - ny) * 1e3)
                    for p, nx, ny in zip(pert, nom_x, nom_y)])
     comp_arr = np.array(COMP) if compensate == "focus" else None
     fab_summary = ({"radius": spec.radius, "radius_pct": spec.radius_pct,
                     "thickness": spec.thickness, "index": spec.index} if fab_on else None)
-    return MonteCarloResult(nominal, np.array(RW), np.array(RS), np.array(BS),
-                            n_trials, distribution, _spec_summary(spec), compensate, comp_arr, fab_summary)
+    return MonteCarloResult(nominal, np.array(RW), np.array(RS), np.array(DV), np.array(BS),
+                            n_trials, distribution, _spec_summary(spec), compensate, comp_arr, fab_summary,
+                            bool(getattr(system, "afocal", False)))
 
 
 # ───────────────────────── inverse sensitivity ─────────────────────────
@@ -589,14 +605,14 @@ def montecarlo(system, elements=None, tolerances: Optional[dict] = None, n_trial
 def _agg_criterion(perfield, nominal, criterion, field, mode):
     """Aggregate a per-field trace to one scalar for a criterion + field, in absolute or delta mode."""
     if criterion == "boresight":
-        vals = [float(np.hypot(p[2] - n[2], p[3] - n[3]) * 1e3) for p, n in zip(perfield, nominal)]
-    elif criterion in ("rms_waves", "rms_spot"):
-        idx = 0 if criterion == "rms_waves" else 1
+        vals = [float(np.hypot(p[3] - n[3], p[4] - n[4]) * 1e3) for p, n in zip(perfield, nominal)]
+    elif criterion in ("rms_waves", "rms_spot", "divergence"):
+        idx = {"rms_waves": 0, "rms_spot": 1, "divergence": 2}[criterion]
         vals = [float(p[idx]) for p in perfield]
         if mode == "delta":
             vals = [v - float(n[idx]) for v, n in zip(vals, nominal)]
     else:
-        raise ValueError("criterion must be 'rms_waves', 'rms_spot' or 'boresight'")
+        raise ValueError("criterion must be 'rms_waves', 'rms_spot', 'divergence' or 'boresight'")
     vals = np.asarray(vals, float)
     return float(vals.max()) if field == "worst" else float(vals[int(field)])
 

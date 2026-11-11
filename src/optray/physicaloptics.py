@@ -36,15 +36,19 @@ class GaussianMode:
         return np.exp(-((x_um ** 2 + y_um ** 2) / self.waist_um ** 2))
 
 
-def _focal_field(result, Nf=201, window_factor=16):
+def _focal_field(result, Nf=201, window_factor=16, plane=None):
     """Direct-Fraunhofer focal field from the ray-traced exit-pupil wavefront.
 
     Amplitude is imposed as a Gaussian on the ray footprint (rays carry phase,
     not amplitude); phase is exp(i k W). Returns (E, E0, f):
     aberrated field, diffraction-limited field (W=0), and the focal axis [m].
+
+    ``plane`` — evaluate at this axial z [mm] instead of the field's own best focus;
+    the wavefront then carries the defocus to that plane (e.g. a flat sensor off the
+    curved field), so the PSF/MTF reflect what that plane actually sees.
     """
     al = result.alive
-    zf = result.best_focus
+    zf = result.best_focus if plane is None else float(plane)
     # Wavefront referenced to THIS field's image point (centroid), piston+tilt removed,
     # on exit-pupil coordinates — so the PSF re-centers correctly on- AND off-axis.
     xp, yp, Wwaves = result._opd_waves(zf)
@@ -71,9 +75,10 @@ def _focal_field(result, Nf=201, window_factor=16):
     return E, E0, f
 
 
-def psf(result, plot=True, Nf=201) -> PSF:
-    """Diffract the exit-pupil field to focus → PSF (+ Strehl ratio)."""
-    E, E0, f = _focal_field(result, Nf)
+def psf(result, plot=True, Nf=201, plane=None) -> PSF:
+    """Diffract the exit-pupil field to focus → PSF (+ Strehl ratio). ``plane`` (z in mm)
+    evaluates off the field's best focus, e.g. at a flat sensor (includes the defocus)."""
+    E, E0, f = _focal_field(result, Nf, plane=plane)
     I = np.abs(E) ** 2
     strehl = float(I.max() / (np.abs(E0) ** 2).max())
     obj = PSF(I / I.max(), f * 1e6, strehl)
@@ -179,13 +184,15 @@ class MTF:
         return _plot_mtf(self)
 
 
-def mtf(result, plot=True, Nf=256) -> MTF:
+def mtf(result, plot=True, Nf=256, plane=None) -> MTF:
     """Modulation transfer function from the physical-optics PSF (|FFT(PSF)|).
 
     The OTF is the Fourier transform of the PSF; the MTF is its normalized
     magnitude. Sagittal/tangential cuts are taken through DC. A near-perfect
-    system approaches the diffraction-limited curve (0 at 2*NA/lambda)."""
-    E, _, f = _focal_field(result, Nf)
+    system approaches the diffraction-limited curve (0 at 2*NA/lambda).
+    ``plane`` (z in mm) evaluates off the field's best focus, e.g. the MTF a flat
+    sensor actually sees on a curved field (includes the defocus)."""
+    E, _, f = _focal_field(result, Nf, plane=plane)
     I = np.abs(E) ** 2
     df = float(f[1] - f[0])                                  # focal sample spacing [m]
     otf = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(I)))
@@ -224,9 +231,10 @@ class EncircledEnergy:
         return _plot_encircled(self)
 
 
-def encircled_energy(result, plot=True, Nf=201) -> EncircledEnergy:
-    """Fraction of PSF energy within a radius (centered on the focal centroid)."""
-    E, _, f = _focal_field(result, Nf)
+def encircled_energy(result, plot=True, Nf=201, plane=None) -> EncircledEnergy:
+    """Fraction of PSF energy within a radius (centered on the focal centroid).
+    ``plane`` (z in mm) evaluates off the field's best focus (e.g. a flat sensor)."""
+    E, _, f = _focal_field(result, Nf, plane=plane)
     I = np.abs(E) ** 2
     fx = f * 1e6                                             # µm
     X, Y = np.meshgrid(fx, fx, indexing="ij")

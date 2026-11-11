@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "optray"
-version = "0.4.0.dev1"
+version = "0.5.0.dev1"
 description = "An exact, thick-lens, non-paraxial sequential optical ray tracer — refractive and reflective systems — with off-axis field analysis, polychromatic tracing, physical-optics PSF/MTF, Zernike decomposition, constrained optimization, a manufacturing tolerancing suite (sensitivity + Monte-Carlo yield), multilayer thin-film coatings (Fresnel + transfer-matrix R/T), and polarization ray tracing (Jones elements, diattenuation/retardance, vector PSF)."
 readme = "README.md"
 requires-python = ">=3.9"

@@ -302,6 +302,44 @@ class Waveplate:
         return R @ np.diag([1.0 + 0j, d]) @ R.T
 
 
+def interface_RT(d_in, N, n1, n2, is_mirror, metal_ri=None, coating=None, wl=None):
+    """Per-ray **unpolarized scalar** reflectance ``R`` and transmittance ``T`` at one interface
+    (v0.5 power channel). Returns ``(R, T)`` arrays, each averaged over s and p.
+
+    Uses the same physics as :func:`apply_surface` — bare :func:`fresnel` or the coating stack's
+    :meth:`Coating.coefficients`, with the transmittance flux factor ``Re(n2·cosθ_t)/Re(n1·cosθ_i)``
+    — but returns *both* R and T scalars (apply_surface only carries the physical branch). Ghost paths
+    need the reflection off a *refracting* surface, which this provides.
+
+    ``d_in`` : (M,3) incoming unit directions. ``N`` : (M,3) unit normals. For a mirror, ``T=0``
+    (ideal ``R=1`` with no metal/coating; metal → Fresnel |r|²; dielectric HR coating → stack |r|²)."""
+    d = d_in / np.linalg.norm(d_in, axis=1, keepdims=True)
+    cos_i = np.clip(np.abs(np.sum(d * N, axis=1)), 1e-9, 1.0)           # orientation-agnostic
+    has_coat = coating is not None and getattr(coating, "layers", None) is not None
+
+    if is_mirror:
+        if has_coat:                                                   # dielectric HR / enhanced mirror
+            n_sub = metal_ri if metal_ri is not None else n1
+            r_s, r_p, _, _ = coating.coefficients(n1, n_sub, cos_i, wl)
+            R = 0.5 * (np.abs(r_s) ** 2 + np.abs(r_p) ** 2)
+            return R, np.zeros_like(R)
+        if metal_ri is not None:                                       # real metal mirror
+            r_s, r_p, _, _, _ = fresnel(n1, metal_ri, cos_i)
+            R = 0.5 * (np.abs(r_s) ** 2 + np.abs(r_p) ** 2)
+            return R, np.zeros_like(R)
+        return np.ones_like(cos_i), np.zeros_like(cos_i)               # ideal mirror
+
+    # refracting surface
+    if has_coat:
+        r_s, r_p, t_s, t_p = coating.coefficients(n1, n2, cos_i, wl)
+    else:
+        r_s, r_p, t_s, t_p, _ = fresnel(n1, n2, cos_i)
+    R = 0.5 * (np.abs(r_s) ** 2 + np.abs(r_p) ** 2)
+    flux = _flux_factor(n1, n2, cos_i)                                 # Re(n2·cosθ_t)/Re(n1·cosθ_i)
+    T = flux * 0.5 * (np.abs(t_s) ** 2 + np.abs(t_p) ** 2)
+    return R, T
+
+
 def apply_surface(E, d_in, d_out, N, n1, n2, is_mirror, metal_ri=None, coating=None, wl=None, jones=None):
     """Update the carried field across one interface (the rotate-in → apply → rotate-out
     sequence, vectorized).

@@ -8,13 +8,14 @@ from dataclasses import dataclass
 import numpy as np
 import matplotlib.pyplot as plt
 
+_CHIEF_MISS_TOL = 0.05        # chief within 5% of the stop radius -> trust it; else use centroid
 _NAVY = "#2A3C73"
 _ORANGE = "#E8743B"
 
 
 @dataclass
 class Spot:
-    """Spot-diagram result (positions in µm relative to the centroid)."""
+    """Spot-diagram result (positions in µm relative to the centroid; mrad for an afocal system)."""
     rms_um: float
     geo_um: float
     airy_um: float
@@ -22,6 +23,7 @@ class Spot:
     y: np.ndarray
     cx: float = 0.0             # image-centroid x on the image plane [mm]
     cy: float = 0.0             # image-centroid y on the image plane [mm]
+    units: str = "µm"          # "µm" (focal spot) or "mrad" (afocal, angular spot)
 
     @property
     def diffraction_limited(self) -> bool:
@@ -45,7 +47,23 @@ class Wavefront:
 
 
 def spot(result, airy=True, plot=True) -> Spot:
-    """Spot diagram + RMS/GEO radius, with an optional Airy-disk reference."""
+    """Spot diagram + RMS/GEO radius, with an optional Airy-disk reference.
+
+    For an **afocal** system (``system.afocal``) the output is collimated, so the spot is **angular**:
+    ray angles about the mean output direction, in **mrad**, with the angular Airy radius
+    ``1.22·λ/D`` (D = output beam diameter) as the diffraction reference."""
+    if getattr(result, "afocal", False):
+        _, tx, ty = result._angular_spot()                            # ray angles about the mean [rad]
+        xr, yr = tx * 1e3, ty * 1e3                                   # mrad
+        rms = float(np.sqrt(np.mean(xr ** 2 + yr ** 2)))
+        geo = float(np.sqrt(xr ** 2 + yr ** 2).max())
+        D = result.output_diameter()                                  # exit beam diameter [mm]
+        lam_mm = result.wavelength_nm * 1e-6
+        airy = float(1.22 * lam_mm / D * 1e3) if D > 0 else float("inf")   # angular Airy radius [mrad]
+        sp = Spot(rms, geo, airy, xr, yr, 0.0, 0.0, units="mrad")
+        if plot:
+            _plot_spot(sp, True)
+        return sp
     zf = result.best_focus
     Pl, dl = result.P[result.alive], result.d[result.alive]
     t = (zf - Pl[:, 2]) / dl[:, 2]
@@ -66,19 +84,21 @@ def spot(result, airy=True, plot=True) -> Spot:
 def _plot_spot(sp: Spot, airy=True):
     fig, ax = plt.subplots(figsize=(4.4, 4.4))
     ax.scatter(sp.x, sp.y, s=2, color=_NAVY, alpha=0.45)
+    u = getattr(sp, "units", "µm")
     if airy and np.isfinite(sp.airy_um):
         th = np.linspace(0, 2 * np.pi, 200)
         ax.plot(sp.airy_um * np.cos(th), sp.airy_um * np.sin(th),
-                color=_ORANGE, lw=1.4, label=f"Airy disk = {sp.airy_um:.2f} µm")
+                color=_ORANGE, lw=1.4, label=f"Airy disk = {sp.airy_um:.2f} {u}")
     # centroid marker (the spot is drawn relative to it, so it sits at the origin)
     ax.plot(0, 0, marker="+", color="#C0392B", ms=13, mew=2.0,
             label=f"centroid @ ({sp.cx:.3f}, {sp.cy:.3f}) mm")
     ax.axhline(0, color="0.7", lw=0.5, zorder=0); ax.axvline(0, color="0.7", lw=0.5, zorder=0)
     ax.legend(fontsize=8, loc="upper right")
     ax.set_aspect("equal")
-    ax.set_xlabel("x (µm)"); ax.set_ylabel("y (µm)")
+    ax.set_xlabel(f"x ({u})"); ax.set_ylabel(f"y ({u})")
     dl = "  ✓ diffraction-limited" if sp.diffraction_limited else ""
-    ax.set_title(f"Spot @ best focus — RMS {sp.rms_um:.2f} µm{dl}")
+    where = "angular (afocal)" if u == "mrad" else "@ best focus"
+    ax.set_title(f"Spot {where} — RMS {sp.rms_um:.2f} {u}{dl}")
     plt.tight_layout(); plt.show()
     return fig
 
@@ -568,6 +588,188 @@ def _plot_distortion(dst: Distortion):
     ax.set_ylabel("distortion (%)")
     ax.set_title(f"Distortion — max |{dst.max_abs:.2f}| %")
     ax.grid(alpha=0.3); plt.tight_layout(); plt.show()
+    return fig
+
+
+@dataclass
+class Telecentricity:
+    """Telecentricity error per field — the real **chief-ray angle** measured from the
+    optical (z) axis, on **both** sides of the system. Zero = perfectly telecentric.
+
+    Image space (``cra_*``): chief-ray angle at the image; zero ⟺ exit pupil at infinity
+    (uniform sensor CRA, flat-field illumination). Object space (``cra_obj_*``): chief-ray
+    launch angle in object space; zero ⟺ entrance pupil at infinity (magnification constant
+    with object distance — the machine-vision/metrology condition). Object space is **only
+    meaningful for a finite object**; for an object at infinity it is N/A (``NaN``).
+
+    ``*_deg`` is the magnitude (≥0); ``*_signed_deg`` carries the direction: **+ diverging**
+    (chief ray tilts away from the axis, pupil on the far side) / **− converging** (toward the
+    axis). A sign flip across the field is the fingerprint of a stop near — but not at — the
+    focal point. ``is_bitelecentric`` is true when *both* sides are telecentric."""
+    field: np.ndarray               # field angle [deg] (object at inf) or object height [mm]
+    cra_deg: np.ndarray             # |image-space chief-ray angle| [deg]
+    cra_signed_deg: np.ndarray      # signed image-space angle [deg]: + diverging / - converging
+    exit_pupil_z: float             # paraxial exit-pupil distance from last vertex [mm]; inf = telecentric
+    cra_obj_deg: np.ndarray         # |object-space chief-ray angle| [deg] (NaN if object at infinity)
+    cra_obj_signed_deg: np.ndarray  # signed object-space angle [deg]
+    entrance_pupil_z: float         # paraxial entrance-pupil distance from first vertex [mm]; inf = telecentric
+    object_applicable: bool         # False when the object is at infinity (object space N/A)
+    mode: str                       # 'angle' or 'height'
+
+    # --- image space -----------------------------------------------------
+    @property
+    def cra_mrad(self) -> np.ndarray:
+        """|Image-space chief-ray angle| per field [mrad]."""
+        return np.radians(self.cra_deg) * 1e3
+
+    @property
+    def cra_signed_mrad(self) -> np.ndarray:
+        """Signed image-space chief-ray angle per field [mrad] (+ diverging / - converging)."""
+        return np.radians(self.cra_signed_deg) * 1e3
+
+    @property
+    def max_abs_deg(self) -> float:
+        """Worst-case |image-space chief-ray angle| across the field [deg]."""
+        v = self.cra_deg[np.isfinite(self.cra_deg)]
+        return float(np.max(np.abs(v))) if len(v) else float("nan")
+
+    @property
+    def is_telecentric(self) -> bool:
+        """Image-space telecentric: worst-case image-space chief-ray angle below ~1 mrad."""
+        return self.max_abs_deg < np.degrees(1e-3)
+
+    # --- object space ----------------------------------------------------
+    @property
+    def cra_obj_mrad(self) -> np.ndarray:
+        """|Object-space chief-ray angle| per field [mrad] (NaN if object at infinity)."""
+        return np.radians(self.cra_obj_deg) * 1e3
+
+    @property
+    def cra_obj_signed_mrad(self) -> np.ndarray:
+        """Signed object-space chief-ray angle per field [mrad]."""
+        return np.radians(self.cra_obj_signed_deg) * 1e3
+
+    @property
+    def max_abs_obj_deg(self) -> float:
+        """Worst-case |object-space chief-ray angle| across the field [deg] (NaN if N/A)."""
+        if not self.object_applicable:
+            return float("nan")
+        v = self.cra_obj_deg[np.isfinite(self.cra_obj_deg)]
+        return float(np.max(np.abs(v))) if len(v) else float("nan")
+
+    @property
+    def is_telecentric_object(self) -> bool:
+        """Object-space telecentric: worst-case object-space chief-ray angle below ~1 mrad
+        (always False when the object is at infinity)."""
+        return self.object_applicable and self.max_abs_obj_deg < np.degrees(1e-3)
+
+    # --- both ------------------------------------------------------------
+    @property
+    def is_bitelecentric(self) -> bool:
+        """True when the system is telecentric in **both** object and image space."""
+        return self.is_telecentric and self.is_telecentric_object
+
+    def plot(self):
+        return _plot_telecentricity(self)
+
+
+def _chief_cra(cd, ref_xy):
+    """(magnitude, signed) chief-ray angle [deg] from direction ``cd`` (3-vector), with the
+    sign set by whether the transverse direction points outward along ``ref_xy`` (+ diverging)
+    or inward (− converging). Returns (nan, nan) if ``cd`` is None."""
+    if cd is None:
+        return float("nan"), float("nan")
+    cd = np.asarray(cd, float)
+    ang = float(np.degrees(np.arctan2(np.hypot(cd[0], cd[1]), abs(cd[2]))))
+    sign = 1.0
+    if ref_xy is not None:
+        rx, ry = ref_xy
+        if np.hypot(rx, ry) > 1e-9:
+            sign = 1.0 if (cd[0] * rx + cd[1] * ry) >= 0 else -1.0
+    return ang, sign * ang
+
+
+def telecentricity(result, plot=True) -> Telecentricity:
+    """Telecentricity error per field, in **object and image space**, from the real chief ray.
+    By default the chief is the exact ray through the stop centre (aperture-independent); where
+    the pupil is too aberrated for that ray to reach the stop centre, it falls back to the robust
+    **bundle-centroid** direction (the mean of the stop-filling bundle). Either way it folds in
+    pupil aberration.
+
+    Image space: chief-ray angle at the image (zero ⟺ exit pupil at infinity — uniform sensor
+    CRA). Object space: chief-ray launch angle (zero ⟺ entrance pupil at infinity — constant
+    magnification; the machine-vision condition), reported only for a finite object. Each side
+    also reports its paraxial pupil distance as the first-order check, and ``is_bitelecentric``
+    flags both-sided telecentricity.
+
+    This mirrors how a telecentric design is scored in Zemax (the chief-ray ``RANG`` operand
+    targeted to zero, on whichever side; pupil-at-infinity is the paraxial check)."""
+    sys = result.system
+    infinite = sys.object_at_infinity
+    fld, cra, cra_s, crao, crao_s = [], [], [], [], []
+    for i, f in enumerate(result.fields):
+        tr = getattr(result[i], "primary", result[i])       # TraceResult (poly -> primary)
+        m = float(np.hypot(f[0], f[1]))
+        fld.append(m)
+        if m < 1e-9:                                         # on-axis chief IS the axis -> exactly 0
+            cra.append(0.0); cra_s.append(0.0)
+            crao.append(float("nan") if infinite else 0.0)
+            crao_s.append(float("nan") if infinite else 0.0)
+            continue
+        # Default: the exact chief ray through the stop centre (aperture-independent). Fall back to
+        # the robust bundle-centroid only when the chief can't reach the centre (pupil too aberrated).
+        miss = getattr(tr, "chief_miss", None)
+        reliable = (miss is not None) and np.isfinite(miss) and (miss < _CHIEF_MISS_TOL)
+        img_dir = tr.chief_dir if reliable else tr.mean_chief_dir("image")
+        obj_dir = tr.chief_dir0 if reliable else tr.mean_chief_dir("object")
+        # image-space sign reference: the bundle's mean landing at the image plane
+        ref = None
+        al = getattr(tr, "alive", None)
+        if al is not None and np.any(al):
+            P = tr.P[al]; d = tr.d[al]
+            t = (tr.best_focus - P[:, 2]) / d[:, 2]
+            ref = (float((P[:, 0] + d[:, 0] * t).mean()), float((P[:, 1] + d[:, 1] * t).mean()))
+        a, s = _chief_cra(None if img_dir is None else np.asarray(img_dir, float), ref)
+        cra.append(a); cra_s.append(s)
+        # object space (sign referenced to the object-height direction = the field)
+        if infinite:
+            crao.append(float("nan")); crao_s.append(float("nan"))
+        else:
+            a0, s0 = _chief_cra(None if obj_dir is None else np.asarray(obj_dir, float), (f[0], f[1]))
+            crao.append(a0); crao_s.append(s0)
+    try:
+        from .paraxial import exit_pupil
+        zxp = float(exit_pupil(sys).z)
+    except Exception:
+        zxp = float("nan")
+    try:
+        from .paraxial import entrance_pupil
+        zep = float(entrance_pupil(sys).z)
+    except Exception:
+        zep = float("nan")
+    obj = Telecentricity(np.array(fld), np.array(cra), np.array(cra_s), zxp,
+                         np.array(crao), np.array(crao_s), zep,
+                         not infinite, "angle" if infinite else "height")
+    if plot:
+        _plot_telecentricity(obj)
+    return obj
+
+
+def _plot_telecentricity(tc: Telecentricity):
+    fig, ax = plt.subplots(figsize=(5.2, 3.6))
+    ax.plot(tc.field, tc.cra_signed_mrad, "o-", color=_NAVY, label="image space")
+    if tc.object_applicable:
+        ax.plot(tc.field, tc.cra_obj_signed_mrad, "s--", color=_ORANGE, label="object space")
+    ax.axhline(0, color="k", lw=0.6)
+    ax.set_xlabel("field angle (deg)" if tc.mode == "angle" else "object height (mm)")
+    ax.set_ylabel("chief-ray angle (mrad)   + diverging / − converging")
+    xp = "∞" if not np.isfinite(tc.exit_pupil_z) else f"{tc.exit_pupil_z:.0f} mm"
+    bits = f"image max {tc.max_abs_deg:.3f}°  (exit pupil {xp})"
+    if tc.object_applicable:
+        ep = "∞" if not np.isfinite(tc.entrance_pupil_z) else f"{tc.entrance_pupil_z:.0f} mm"
+        bits += f"\nobject max {tc.max_abs_obj_deg:.3f}°  (entrance pupil {ep})"
+    ax.set_title("Telecentricity error — " + bits, fontsize=9)
+    ax.legend(fontsize=8); ax.grid(alpha=0.3); plt.tight_layout(); plt.show()
     return fig
 
 

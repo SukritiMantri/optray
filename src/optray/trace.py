@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import numpy as np
 from .materials import index
-from .coatings import initial_field, apply_surface, METALS
+from .coatings import initial_field, apply_surface, interface_RT, METALS
 
 
 def trace(system, source):
@@ -55,6 +55,7 @@ def _trace_bundle(system, P, d, opl, alive, wl=None, E=None):
     xp = yp = None
     last = len(system.surfaces) - 1
     path = [P.copy()]                               # ray positions at each surface (for layout)
+    w = np.ones(len(P))                             # v0.5 scalar power/weight: ×T transmit, ×R reflect
     for i, surf in enumerate(system.surfaces):
         mirror = surf.is_mirror
         n_next = n_prev if mirror else (index(surf.glass, wl) + surf.dn)   # mirror keeps the medium
@@ -80,8 +81,12 @@ def _trace_bundle(system, P, d, opl, alive, wl=None, E=None):
             cost = np.sqrt(np.clip(1.0 - s2, 0.0, None))
             dd = mu * d + (mu * cosi - cost)[:, None] * N
         dd /= np.linalg.norm(dd, axis=1, keepdims=True)
+        metal_ri = METALS.get(surf.metal) if (mirror and surf.metal) else None
+        if surf.jones is None:                       # v0.5 scalar power: R (mirror) or T (refract)
+            R_i, T_i = interface_RT(d, N, n_prev, n_next, mirror, metal_ri,
+                                    coating=surf.coating, wl=wl)
+            w = w * (R_i if mirror else T_i)
         if E is not None:                            # carry the polarization field across this surface
-            metal_ri = METALS.get(surf.metal) if (mirror and surf.metal) else None
             E = apply_surface(E, d, dd, N, n_prev, n_next, mirror, metal_ri,
                               coating=surf.coating, wl=wl, jones=surf.jones)
         if surf.semi_dia > 0:                        # aperture is in the element's own frame
@@ -93,7 +98,7 @@ def _trace_bundle(system, P, d, opl, alive, wl=None, E=None):
             P, d = out_element(P, d, pert.dec, Rm, piv)
         path.append(P.copy())
 
-    return TraceResult(system, P, d, opl, alive, xp, yp, zvals, path, wl, E=E)
+    return TraceResult(system, P, d, opl, alive, xp, yp, zvals, path, wl, E=E, weight=w, n_image=n_prev)
 
 
 def _forward(system, P, d, upto, vignette=False, wl=None):
@@ -180,7 +185,18 @@ def _attach_chief(system, res, field, wl):
         Q, do, alive = _forward(system, cP[None, :], cd[None, :], len(system.surfaces), wl=wl)
         if bool(alive[0]):
             res.chief_P = Q[0]
-            res.chief_dir = do[0]
+            res.chief_dir = do[0]            # image-space direction (at the last surface)
+            res.chief_dir0 = cd              # object-space launch direction (for object telecentricity)
+            # how close the solved chief actually got to the stop centre, as a fraction of the stop
+            # radius: ~0 means the chief is valid; large means the pupil is too aberrated to reach the
+            # centre (telecentricity then falls back to the robust bundle-centroid).
+            try:
+                ks = system._resolved_stop()
+                Qs, _, _ = _forward(system, cP[None, :], cd[None, :], ks, wl=wl)
+                rs = float(system.stop_surface.semi_dia)
+                res.chief_miss = float(np.hypot(Qs[0, 0], Qs[0, 1]) / rs) if rs > 0 else 0.0
+            except Exception:
+                res.chief_miss = None
     except Exception:
         pass
 
@@ -215,6 +231,11 @@ class MultiFieldResult:
     def distortion(self, plot=True):
         """Chief-ray distortion vs field (see optray.analyses.distortion)."""
         from . import analyses; return analyses.distortion(self, plot)
+
+    def telecentricity(self, plot=True):
+        """Image-space telecentricity error (real chief-ray angle) vs field
+        (see optray.analyses.telecentricity)."""
+        from . import analyses; return analyses.telecentricity(self, plot)
 
     def transmission(self):
         """Per-field transmission (a value per field). Needs a polarization trace."""
@@ -368,6 +389,11 @@ class PolyFieldResult:
         """Chief-ray distortion vs field (primary wavelength; see optray.analyses.distortion)."""
         from . import analyses; return analyses.distortion(self, plot)
 
+    def telecentricity(self, plot=True):
+        """Image-space telecentricity error (real chief-ray angle) vs field, primary
+        wavelength (see optray.analyses.telecentricity)."""
+        from . import analyses; return analyses.telecentricity(self, plot)
+
     def __repr__(self):
         return (f"PolyFieldResult(n_fields={len(self.results)}, "
                 f"n_wavelengths={len(self.system.wavelengths)})")
@@ -376,21 +402,57 @@ class PolyFieldResult:
 class TraceResult:
     """Output of a trace, and the hub every analysis hangs off."""
 
-    def __init__(self, system, P, d, opl, alive, xp, yp, zvals, path, wavelength_nm=None, E=None):
+    def __init__(self, system, P, d, opl, alive, xp, yp, zvals, path, wavelength_nm=None, E=None,
+                 weight=None, n_image=1.0):
         self.system = system                        # frozen snapshot of the prescription as traced
         self.wavelength_nm = float(wavelength_nm) if wavelength_nm is not None else system.wavelength_nm
+        self.n_image = float(n_image)               # refractive index of the image-space medium (OPD seg)
+        self.afocal = bool(getattr(system, "afocal", False))   # afocal image space: angular spot, plane wavefront
         self.P, self.d, self.opl, self.alive = P, d, opl, alive
         self.xp, self.yp = xp, yp
         self.zvals = zvals
         self.path = path                            # list of (N,3) positions, one per surface (+start)
         self.chief_dir = None                       # chief-ray direction at the last surface (set by _trace_pupil)
         self.chief_P = None                         # chief-ray position at the last surface
+        self.chief_dir0 = None                      # chief-ray launch direction in object space
+        self.chief_miss = None                      # chief-ray stop-centre miss / stop radius (reliability)
         self.E = E                                  # carried polarization field (K,N,3) complex, or None (v0.4)
+        self.weight = (weight if weight is not None   # v0.5 scalar power per ray (∏ T transmit, ∏ R reflect)
+                       else np.ones(len(P)))
+
+    def power(self):
+        """Mean surviving ray **power** (v0.5): the scalar fraction of input power reaching the image,
+        from the Fresnel/coating transmittances along the path — like :meth:`transmission` but works
+        **without** a polarization trace (uses the carried scalar weight). ``0`` if all rays are lost."""
+        al = self.alive
+        return float(self.weight[al].mean()) if al.any() else 0.0
 
     @property
     def n_alive(self):
         """Number of surviving rays (not vignetted or lost to TIR)."""
         return int(self.alive.sum())
+
+    def mean_chief_dir(self, space="image"):
+        """Bundle-**centroid** ray direction [unit 3-vector] — a robust chief-ray proxy for
+        telecentricity. Averages the surviving stop-filling bundle (symmetric about the stop
+        centre by construction), so it stays well-defined where the single ray through the exact
+        stop centre is numerically ill-posed (large pupil aberration). ``space='image'`` uses the
+        exit directions at the last surface; ``space='object'`` uses the launch directions
+        (``path[1]-path[0]``). Returns ``None`` if unavailable."""
+        al = self.alive
+        if not np.any(al):
+            return None
+        if space == "image":
+            v = self.d[al]
+        else:
+            if self.path is None or len(self.path) < 2:
+                return None
+            v = np.asarray(self.path[1], float)[al] - np.asarray(self.path[0], float)[al]
+        nrm = np.linalg.norm(v, axis=1, keepdims=True)
+        v = v / np.where(nrm == 0.0, 1.0, nrm)
+        m = v.mean(axis=0)
+        n = float(np.linalg.norm(m))
+        return m / n if n > 0 else None
 
     def transmission(self):
         """Fraction of input power that reaches the image (Fresnel / coating losses),
@@ -448,34 +510,54 @@ class TraceResult:
         yf = Pl[:, 1] + dl[:, 1] * t
         return np.sqrt(np.var(xf) + np.var(yf)), xf, yf
 
-    def _scan(self, lo, hi, npts):
-        best = (None, np.inf)
-        for zf in np.linspace(lo, hi, npts):
-            r, *_ = self._spot_rms_at(zf)
-            if r < best[1]:
-                best = (zf, r)
-        return best
-
     @property
     def best_focus(self):
-        """Axial plane [mm] minimizing the RMS spot (two-pass scan)."""
-        last = self.system.surfaces[-1]
-        c = self.system.image_plane_z                        # signed detector plane (mirror-aware)
-        half = abs(last.thickness) + 10.0
-        z0, _ = self._scan(c - half, c + half, 200)
-        if z0 is None:                                       # no surviving rays → fall back to the plane
-            return float(c)
-        w = 2.0 * half / 200.0
-        z1, _ = self._scan(z0 - 2 * w, z0 + 2 * w, 200)      # ~w/50 resolution
-        w2 = 4.0 * w / 200.0
-        z2, _ = self._scan(z1 - 2 * w2, z1 + 2 * w2, 200)    # sub-µm refinement
-        return float(z2)
+        """Axial plane [mm] minimizing the RMS spot — **closed form**.
+
+        Each ray is a straight line, so its intercept x(z) = (dx/dz)·z + const is *linear* in the
+        image-plane z. Hence the spot variance Var(x)+Var(y) is **exactly** a parabola
+        ``A·z² + B·z + C`` with ``A = Var(ax)+Var(ay)``, ``B = 2[Cov(ax,bx)+Cov(ay,by)]`` (ax=dx/dz,
+        bx = Px − ax·Pz). The minimum is the vertex ``z* = −B/(2A)``: exact, continuous
+        (differentiable in the lens variables — needed for optimization) and scan-free (~400× the old
+        grid scan). Falls back to the paraxial image plane for a degenerate beam (no rays, or a
+        collimated/afocal output where A ≤ 0 → no finite focus)."""
+        al = self.alive
+        P = self.P[al]; d = self.d[al]
+        c = float(self.system.image_plane_z)                 # signed detector plane (mirror-aware)
+        if len(P) < 2:                                       # no spread → no defined focus
+            return c
+        ax = d[:, 0] / d[:, 2]; ay = d[:, 1] / d[:, 2]        # ray slopes dx/dz, dy/dz
+        bx = P[:, 0] - ax * P[:, 2]; by = P[:, 1] - ay * P[:, 2]
+        A = float(np.var(ax) + np.var(ay))                    # curvature of the variance parabola
+        if A <= 0:                                            # collimated / afocal → no finite focus
+            return c
+        covx = float(np.mean(ax * bx) - ax.mean() * bx.mean())
+        covy = float(np.mean(ay * by) - ay.mean() * by.mean())
+        return -(covx + covy) / A                             # vertex z* = −B/(2A), B = 2(covx+covy)
 
     @property
     def rms_spot_um(self):
-        """RMS spot radius at best focus [µm]."""
+        """RMS spot radius at best focus [µm]. (For an afocal/collimated output there is no focus,
+        so this is the beam footprint, not a blur — use :attr:`rms_spot_mrad` instead.)"""
         r, _, _ = self._spot_rms_at(self.best_focus)
         return float(r * 1e3)
+
+    def _angular_spot(self):
+        """(rms, θx, θy) of the output ray angles about the mean direction [rad]. The afocal analog of
+        the spot: for a collimated output the 'spot' is angular, not a position at a focus."""
+        d = self.d[self.alive]
+        if len(d) == 0:
+            e = np.empty(0); return np.inf, e, e
+        tx = np.arctan2(d[:, 0], d[:, 2]); ty = np.arctan2(d[:, 1], d[:, 2])
+        tx = tx - tx.mean(); ty = ty - ty.mean()            # about the mean (chief) direction
+        return float(np.sqrt(np.var(tx) + np.var(ty))), tx, ty
+
+    @property
+    def rms_spot_mrad(self):
+        """RMS **angular** spot radius [mrad] — the afocal-mode spot (ray-angle spread about the mean
+        output direction). 0 ⟺ a perfect plane-wave (collimated) output. The angular analog of
+        :attr:`rms_spot_um` for afocal systems (beam expanders, collimators)."""
+        return float(self._angular_spot()[0] * 1e3)
 
     @property
     def image_point(self):
@@ -520,21 +602,41 @@ class TraceResult:
         point (spot centroid) and with **piston + tilt removed**.
 
         Pupil coordinates are taken in the **exit-pupil plane** (see
-        :meth:`_pupil_coords`). The OPD *values* are the total optical path to the
-        image point (intrinsic to each ray, so independent of the pupil plane); the
+        :meth:`_pupil_coords`). The OPD *values* are the total **optical** path to the
+        image point — the accumulated OPL through the system plus the final
+        surface→image segment scaled by the image-space index ``n_image`` (so it is a
+        true optical path, not geometric distance, when the image forms in a medium
+        other than air); intrinsic to each ray, so independent of the pupil plane; the
         exit pupil sets the coordinate the wavefront is plotted against. Removing the
         best-fit plane makes this valid off-axis (the chief-ray tilt is an image
-        *shift*, not an aberration). Returns (xp, yp, W_waves)."""
-        if zf is None:
-            zf = self.best_focus
+        *shift*, not an aberration). Returns (xp, yp, W_waves).
+
+        **Afocal mode** (``system.afocal``): the ideal output is a *plane wave*, not a sphere to a
+        focus — so the OPD is the accumulated OPL across the pupil referenced to a **plane** (piston +
+        tilt removed, no focus-point projection). This avoids the spurious defocus a finite reference
+        point would inject into a collimated beam, and ``zf`` is ignored."""
         al = self.alive
         Pl, dl, ob = self.P[al], self.d[al], self.opl[al]
         xp, yp, _ = self._pupil_coords(al)
-        t = (zf - Pl[:, 2]) / dl[:, 2]
-        xc = float((Pl[:, 0] + dl[:, 0] * t).mean())        # centroid image point
-        yc = float((Pl[:, 1] + dl[:, 1] * t).mean())
-        seg = np.sqrt((xc - Pl[:, 0]) ** 2 + (yc - Pl[:, 1]) ** 2 + (zf - Pl[:, 2]) ** 2)
-        W = ob + seg
+        if getattr(self, "afocal", False):
+            # plane-wave reference: advance every ray along its direction to a common exit plane (the
+            # last-surface vertex), adding the image-space optical path, THEN remove piston+tilt. The
+            # advance is essential when the exit surface is curved — otherwise the surface sag leaks in
+            # as a spurious defocus. For a perfect collimated output this is flat → 0.
+            z_ref = float(self.zvals[-1])
+            t = (z_ref - Pl[:, 2]) / dl[:, 2]
+            W = ob + getattr(self, "n_image", 1.0) * t
+        else:
+            if zf is None:
+                zf = self.best_focus
+            t = (zf - Pl[:, 2]) / dl[:, 2]
+            xc = float((Pl[:, 0] + dl[:, 0] * t).mean())    # centroid image point
+            yc = float((Pl[:, 1] + dl[:, 1] * t).mean())
+            seg = np.sqrt((xc - Pl[:, 0]) ** 2 + (yc - Pl[:, 1]) ** 2 + (zf - Pl[:, 2]) ** 2)
+            # the final surface->image segment is physical distance; scale by the image-space index
+            # (captured at trace time, mirror-aware) so the OPD is a true optical path when the image
+            # forms in a medium other than air (immersion). Defaults to 1.0 for results built without it.
+            W = ob + getattr(self, "n_image", 1.0) * seg
         A = np.column_stack([np.ones_like(xp), xp, yp])     # piston + x/y tilt
         coef, *_ = np.linalg.lstsq(A, W, rcond=None)
         W = W - A @ coef
@@ -618,17 +720,18 @@ class TraceResult:
         """Ray-aberration & OPD fans (see optray.analyses.ray_fan)."""
         from . import analyses; return analyses.ray_fan(self, plot)
 
-    def encircled_energy(self, plot=True):
-        """Encircled-energy curve (see optray.physicaloptics.encircled_energy)."""
-        from . import physicaloptics as po; return po.encircled_energy(self, plot)
+    def encircled_energy(self, plot=True, plane=None):
+        """Encircled-energy curve (see optray.physicaloptics.encircled_energy). ``plane`` [mm] evaluates off best focus."""
+        from . import physicaloptics as po; return po.encircled_energy(self, plot, plane=plane)
 
-    def psf(self, plot=True):
-        """Physical-optics PSF + Strehl (see optray.physicaloptics.psf)."""
-        from . import physicaloptics as po; return po.psf(self, plot)
+    def psf(self, plot=True, plane=None):
+        """Physical-optics PSF + Strehl (see optray.physicaloptics.psf). ``plane`` [mm] evaluates off best focus."""
+        from . import physicaloptics as po; return po.psf(self, plot, plane=plane)
 
-    def mtf(self, plot=True):
-        """Modulation transfer function (see optray.physicaloptics.mtf)."""
-        from . import physicaloptics as po; return po.mtf(self, plot)
+    def mtf(self, plot=True, plane=None):
+        """Modulation transfer function (see optray.physicaloptics.mtf). ``plane`` [mm] evaluates off best
+        focus — e.g. the MTF a flat sensor sees on a curved field (includes the defocus)."""
+        from . import physicaloptics as po; return po.mtf(self, plot, plane=plane)
 
     def coupling(self, mode) -> float:
         """Power overlap (0..1) with a target mode (see optray.physicaloptics.coupling)."""

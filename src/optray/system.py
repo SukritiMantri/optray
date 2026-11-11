@@ -39,7 +39,7 @@ class System:
     def __init__(self, wavelength_nm,
                  object_distance: float = float("inf"),
                  field_type: Optional[str] = None,
-                 weights=None):
+                 weights=None, afocal: bool = False):
         if isinstance(wavelength_nm, (list, tuple)):
             self._wavelengths: List[float] = [float(x) for x in wavelength_nm]
         else:
@@ -55,6 +55,10 @@ class System:
         self.perturbations: list = []                   # element tilt/decenter (tolerancing)
         self.stop: Optional[int] = None                 # 1-indexed; None → resolved default
         self.object_distance: float = float(object_distance)
+        # afocal image-space mode (Zemax-style): output is a collimated beam, so image-space
+        # metrics are angular — the "spot" is the RMS ray-angle spread [mrad] and the wavefront
+        # is referenced to a plane wave (not a focus). Set explicitly; never auto-detected.
+        self.afocal: bool = bool(afocal)
         self._fields: List[Tuple[float, float]] = []    # empty → default on-axis (0,0)
         self.max_field: Optional[float] = None          # override for normalization
 
@@ -228,11 +232,34 @@ class System:
         from .optimize import optimize
         return optimize(self, vary, minimize, **kw)
 
+    def optimize_dls(self, vary, operands=None, source=None, **kw):
+        """Damped-least-squares (Levenberg–Marquardt) optimization over a multi-operand,
+        plane-aware merit (v0.5; see optray.dls / optray.merit). Pass ``operands=`` (a list of
+        :class:`~optray.merit.Operand`) for full control or ``targets={...}`` for the friendly
+        form; pass ``source=`` when any ray operand is present."""
+        from .dls import optimize_dls
+        return optimize_dls(self, vary, operands, source=source, **kw)
+
+    def ghosts(self, source, order: int = 2, surfaces=None):
+        """Double-bounce **ghost** (reflection-path stray light) analysis → :class:`~optray.ghosts.GhostResult`
+        (v0.5). ``source`` is a whole-beam ``Collimated``/``PointSource``; ``surfaces`` (1-indexed) restricts
+        the reflecting surfaces (``None`` → all refracting). See optray.ghosts."""
+        from .ghosts import ghosts
+        return ghosts(self, source, order=order, surfaces=surfaces)
+
     # --- paraxial readouts (y-nu marginal-ray trace, object at infinity) ---
     def paraxial(self):
         """First-order properties (see optray.paraxial.Paraxial)."""
         from .paraxial import paraxial
         return paraxial(self)
+
+    def abcd(self, wl=None, first: int = 1, last=None):
+        """System ABCD ray-transfer matrix (textbook (y, u) convention), per wavelength — from
+        just before surface ``first`` to just after surface ``last`` (1-indexed; default whole
+        system), excluding the gap after ``last``. For object & image in air, EFL = −1/C and this
+        is the matrix Gaussian-beam ``q`` propagation uses. See optray.paraxial.abcd."""
+        from .paraxial import abcd
+        return abcd(self, wl=wl, first=first, last=last)
 
     def entrance_pupil(self):
         """Entrance pupil (image of the stop in object space); see optray.paraxial."""
@@ -300,6 +327,8 @@ class System:
         import numpy as np
         from scipy.optimize import minimize_scalar
         from .sources import Pupil
+        if self.afocal:                                          # afocal: no finite focus to set
+            return self
         if criterion not in ("rms_spot", "rms_waves"):
             raise ValueError("criterion must be 'rms_spot' or 'rms_waves'")
         res = self.trace(Pupil(n_rays=n_rays))

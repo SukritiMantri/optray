@@ -1,10 +1,10 @@
 # optray
 
-**An exact, thick-lens, non-paraxial sequential optical ray tracer — with off-axis field analysis, polychromatic tracing, a physical-optics PSF/MTF, Zernike decomposition, constrained optimization, a full tolerancing stack (sensitivity + Monte-Carlo yield), and thin-film coatings + polarization ray tracing — written from scratch in Python.**
+**An exact, thick-lens, non-paraxial sequential optical ray tracer — with off-axis field analysis, polychromatic tracing, a physical-optics PSF/MTF, Zernike decomposition, damped-least-squares optimization, a full tolerancing stack (sensitivity + Monte-Carlo yield), thin-film coatings + polarization ray tracing, and double-bounce ghost analysis — written from scratch in Python.**
 
-> **Status: v0.4 (pre-1.0, in active development).** The physics engine is validated against Zemax on reference designs; the analysis, optimization, tolerancing, and coatings + polarization layers are complete and tested (**164 passing tests**). The API is still settling.
+> **Status: v0.5 (pre-1.0, in active development).** The physics engine is validated against Zemax on reference designs; the analysis, optimization (scalar **and** damped-least-squares), tolerancing, coatings + polarization, and ghost layers are complete and tested (**226 passing tests**). The API is still settling.
 
-`optray` traces real, thick lenses with **exact vector Snell refraction** (no paraxial approximation) on **general surfaces** (spherical, conic, even-asphere, cylindrical, flat), across **field and wavelength**, and turns the result into the analyses an optical designer actually uses — spot diagrams, ray/OPD fans, wavefront maps, Zernike coefficients, physical-optics PSF + Strehl, MTF, distortion — plus **constrained optimization**, a **manufacturing tolerancing** suite (alignment + fabrication sensitivity and Monte-Carlo yield with compensators), and an energy/polarization layer with **multilayer coatings** (Fresnel + transfer-matrix R/T) and **polarization ray tracing** (Jones elements, diattenuation/retardance, vector PSF). Built from first principles: the point is to *understand* the physics end-to-end, not just operate a commercial tool.
+`optray` traces real, thick lenses with **exact vector Snell refraction** (no paraxial approximation) on **general surfaces** (spherical, conic, even-asphere, cylindrical, flat), across **field and wavelength**, and turns the result into the analyses an optical designer actually uses — spot diagrams, ray/OPD fans, wavefront maps, Zernike coefficients, physical-optics PSF + Strehl, MTF, distortion — plus **optimization** (a scalar-metric optimizer *and* a **damped-least-squares** engine with a multi-operand, flat-sensor-aware merit), a **manufacturing tolerancing** suite (alignment + fabrication sensitivity and Monte-Carlo yield with compensators), an energy/polarization layer with **multilayer coatings** (Fresnel + transfer-matrix R/T) and **polarization ray tracing** (Jones elements, diattenuation/retardance, vector PSF), and **ghost analysis** (double-bounce reflection-path stray light). Built from first principles: the point is to *understand* the physics end-to-end, not just operate a commercial tool.
 
 ## Quickstart
 
@@ -23,7 +23,8 @@ res.spot(airy=True)          # spot diagram + Airy-disk reference
 res.wavefront()              # OPD map + RMS in waves
 print(res.rms_waves, res.psf().strehl)                      # ~0.03 waves, Strehl ~0.97
 
-lens.optimize(vary=["s1.radius", "s3.radius"], minimize="rms_wavefront")
+lens.optimize(vary=["s1.radius", "s3.radius"], minimize="rms_wavefront",
+              source=ot.Collimated(diameter=10, n_rays=1000))
 ```
 
 **Off-axis + polychromatic — a Cooke triplet across three fields and three colours:**
@@ -44,9 +45,15 @@ lens.set_fields([(0, 0), (0, 14), (0, 20)])                # on-axis, mid, edge
 lens.focus()                 # place the single image plane (Zemax-style Quick Focus)
 res = lens.trace(ot.Pupil(n_rays=2000))
 res[2].primary.spot()        # edge-field spot diagram
-res[2].primary.mtf()         # MTF at the edge field
+res[2].primary.mtf()         # MTF at the edge field (its own best focus)
+res[2].primary.mtf(plane=res[0].primary.best_focus)   # ...or on the flat sensor (field-curvature defocus)
 res.distortion()             # chief-ray distortion vs field
 ```
+
+> `telecentricity()` is also available (object- and image-space chief-ray angle, signed, with a
+> bi-telecentric check) — meaningful for telecentric designs such as the machine-vision lenses, where
+> it reads ≈0. A fast camera triplet like the one above is deliberately **not** telecentric, so it is
+> omitted here.
 
 **Tolerancing — how sensitive is the build, and what's the yield?**
 
@@ -55,11 +62,12 @@ res.distortion()             # chief-ray distortion vs field
 ELEMS = [(1, 2), (3, 4), (5, 6)]
 FAB   = {"radius": 0.1, "thickness": 0.05, "index": 0.0005}
 
-# 1) sensitivity — rank every alignment + fabrication DOF
+# 1) sensitivity — rank every alignment + fabrication DOF.
+#    NOTE: fabrication DOFs are OPT-IN. Pass fab_tolerances= (or spec="default") or you get
+#    ALIGNMENT ONLY (tx/ty/dx/dy/dz) — no radius/thickness/index rows.
 sens = lens.sensitivity(ELEMS, fab_tolerances=FAB)
-# or use per-surface/per-element tolerances, or the built-in realistic defaults (printed when used):
-#   sens = lens.sensitivity(ELEMS, spec="default")
-#   sens = lens.sensitivity(ELEMS, spec=ot.ToleranceSpec.defaults().override(surface=1, radius=0.02))
+#   sens = lens.sensitivity(ELEMS, spec="default")   # built-in realistic fab+align set (printed when used)
+#   sens = lens.sensitivity(ELEMS)                    # alignment-only (no fab rows)
 print(sens)                                          # worst-field change per DOF
 sens.tornado("rms_waves")                            # which tolerance hurts most?
 
@@ -72,6 +80,13 @@ print(mc.focus_travel())                                   # is the refocus mech
 # 3) yield against a spec sheet — each criterion + the combined all-pass yield
 mc.report([ot.Criterion("wavefront", "rms_waves", 0.1, "delta"),
            ot.Criterion("pointing",  "boresight", 50,  "absolute")])
+
+# AFOCAL systems (beam expanders, collimators): the spot criterion is the ANGULAR RMS spot [mrad],
+# and `divergence` tolerances the output collimation — both afocal-correct automatically. The built-in
+# `compensate="focus"` is a no-op here (no focus plane), so compensate with a lens gap instead.
+#   mc = expander.montecarlo(ELEMS, fab_tolerances=FAB, n_trials=300, focus=None)
+#   mc.report([ot.Criterion("wavefront",  "rms_waves",  0.07),   # Marechal lambda/14 (diffraction-limited)
+#              ot.Criterion("divergence", "divergence", 0.20)])  # a few x the Gaussian floor lambda/(pi*w)
 ```
 
 **Coatings + polarization — energy throughput, R/T spectra, and polarization state:**
@@ -102,33 +117,46 @@ r[0].polarization()                 # diattenuation + retardance pupil maps
 r[0].vector_psf()                   # polarization-resolved (vector) PSF
 ```
 
-## Features (v0.4)
+## Features (v0.5)
 
 - **Exact non-paraxial** sequential ray trace (vector Snell + TIR), 3-D, multi-element.
 - **General surfaces:** sphere / conic / even-asphere (A₄/A₆/A₈) / cylinder / flat.
 - **Reflective surfaces** (`glass="mirror"`) → **mirror / catadioptric systems** (Newtonian, Cassegrain): exact reflection with automatic axis-fold, and a mirror-aware paraxial layer (`n'=−n`), so EFL / focus / analysis / tolerancing all work for reflective systems.
-- **Paraxial layer:** y–nu / ABCD with real thickness — entrance & exit pupils, stop, object at finite or infinite conjugate, EFL, magnification, object/image NA, **signed image distance** (handles virtual images), **f-number**, and the **Lagrange invariant**.
+- **Paraxial layer:** y–nu / ABCD with real thickness — entrance & exit pupils, stop, object at finite or infinite conjugate, EFL, magnification, object/image NA, **signed image distance** (handles virtual images), **f-number**, and the **Lagrange invariant**. The full **system ABCD matrix** is exposed via `System.abcd()` (built from the real thick surfaces), plus an `ABCD` namespace of element matrices — `ABCD.free_space` / `thin_lens` / `refraction` — the matrix for Gaussian-beam `q` propagation and afocal/telescope design.
 - **Off-axis fields** with ray aiming (fills the stop) and an explicit **chief ray**.
 - **Polychromatic:** multi-wavelength systems with per-wavelength weights and a primary line; a **Sellmeier glass catalog** (13 glasses, V_d ≈ 25–95) plus `dispersion()` curves and a `glass_map()` Abbe diagram.
-- **Analyses:** layout, spot (+ Airy disk), ray/OPD fans, wavefront + RMS, **Zernike** decomposition, through-focus / best-focus, physical-optics **PSF + Strehl**, **MTF**, encircled energy, field curvature, **distortion**, lateral colour, axial colour, chromatic focal shift, interferogram.
+- **Analyses:** layout, spot (+ Airy disk), ray/OPD fans, wavefront + RMS, **Zernike** decomposition, through-focus / best-focus, physical-optics **PSF + Strehl**, **MTF**, encircled energy (each with an optional `plane=` to evaluate off the field's best focus — e.g. the MTF a **flat sensor** actually sees on a curved field, defocus included), field curvature, **distortion**, **telecentricity** (object- and image-space chief-ray angle, with a bi-telecentric check), lateral colour, axial colour, chromatic focal shift, interferogram.
 - **System image plane + Quick-Focus:** a single physical detector plane placed by `focus()` (paraxial-seeded, real-ray refined — like Zemax's Quick Focus), so multi-field analysis is evaluated where the sensor actually sits.
-- **Optimization** (SciPy) against RMS wavefront or RMS spot, weighted over all fields and wavelengths, with an optional **fixed-EFL constraint** and **per-variable bounds** (`bounds={"s1.thickness": (1, 15)}`).
+- **Afocal image space** (`System(..., afocal=True)`, like Zemax's checkbox): for collimated-output systems (beam expanders, collimators, telescopes) the image-space metrics become **angular** — the spot is the RMS ray-angle spread in **mrad** (`spot()` / `rms_spot_mrad`, with an angular Airy radius `1.22·λ/D`) and the wavefront is referenced to a **plane wave** instead of a focus (`wavefront()` / `rms_waves`), avoiding the spurious defocus a finite focus reference would inject. `focus()` is a no-op and EFL / image distance are `inf`. Collimation quality also reads directly from `divergence_mrad()`.
+- **Optimization — two engines:**
+  - **Scalar metric** (SciPy Powell/Nelder-Mead) against RMS wavefront or RMS spot, weighted over all fields and wavelengths, with an optional **fixed-EFL constraint** and **per-variable bounds** (`bounds={"s1.thickness": (1, 15)}`).
+  - **Damped least squares** (Levenberg–Marquardt) over a **multi-operand merit** (`System.optimize_dls`): `Operand`s for EFL, f/#, **magnification** (ABCD-based — transverse for finite conjugates, beam/angular ratio for afocal), spot, wavefront, field curvature, **distortion**, **telecentricity** (object- and image-space), **divergence** (output collimation / afocal) and thickness, each **plane-aware** (minimize on a **common flat sensor** or per-field focus) with `=`/`<`/`>` targets and weights — or a friendly `targets={'efl':49.45,'spot':'min'}` shortcut. Succeeds on field-curvature-limited designs where the scalar optimizer stalls. (`best_focus` is now closed-form, so the merit is smooth and fast.)
 - **Tilt / decenter** (coordinate-break element perturbations) → the basis for tolerancing; perturbations merge per element and clear cleanly.
 - **Tolerancing suite:**
   - **Sensitivity** — perturb every **alignment** DOF (tilt/decenter/despace) and **fabrication** DOF (radius / thickness / index melt, auto-scoped per surface) to ±tolerance; ranked, per-field, worst-field, with a tornado chart.
   - **Monte-Carlo yield** — sample all DOFs jointly, with **absolute** or **degradation-budget** spec modes, per-field distributions, and a **back-focus refocus compensator** that reports the required focus travel.
   - **`ToleranceSpec`** — per-surface / per-element / per-DOF tolerances (not one global value): uniform, built-in realistic defaults (printed when used), or targeted overrides. Radius as an absolute ΔR **or** a % of \|R\| (test-plate) → per-surface ΔR.
-  - **Acceptance criteria + yield** — a spec sheet of named `Criterion`s (metric + limit + absolute/degradation mode); `yield_against` reports each criterion's yield **and** the combined all-pass yield (computed per-trial, so correlated failures are handled).
+  - **Acceptance criteria + yield** — a spec sheet of named `Criterion`s (metric `rms_waves` / `rms_spot` / `divergence` / `boresight`, + limit + absolute/degradation mode); `yield_against` reports each criterion's yield **and** the combined all-pass yield (computed per-trial, so correlated failures are handled). For an **afocal** system the spot criterion is the **angular** RMS spot [mrad] and `divergence` tolerances the output collimation — both afocal-correct automatically.
   - **Inverse sensitivity** — the tolerance *budget*: for each DOF, the loosest tolerance before it alone hits your degradation limit (`mode="delta"` / `"absolute"`), found by per-DOF root-find and ranked tightest-first.
 - **Coatings + polarization** (opt-in — pass `polarization=` on the source; off by default, so geometry is unchanged):
   - **Energy / throughput** — each ray carries a flux-normalized 3-D **E-field**, so `transmission()` / `reflectance()` / `throughput()` report real system efficiency and the PSF is Fresnel-apodized; `relative_illumination()` gives off-axis dimming.
   - **Multilayer coatings** — `ot.Coating(layers, design_nm)` with a transfer-matrix (characteristic-matrix) R/T computation on refracting surfaces **and** mirrors: AR coatings, dielectric **HR** stacks, beamsplitters; `Coating.spectrum()` / `spectrum_vs_angle()` plot R/T vs wavelength and angle. Real **metal mirrors** (`metal="Al"/"Ag"/"Au"`) with complex-index reflectance.
   - **Polarization ray tracing** — idealized **Jones elements** (`ot.Polarizer`, `ot.Waveplate`, `ot.JonesElement`), per-ray **diattenuation / retardance** pupil maps (`res.polarization()`), and a polarization-resolved **vector PSF** (`res.vector_psf()`).
+- **Ghosts** (v0.5) — double-bounce **reflection-path stray light**: `System.ghosts()` enumerates every two-surface reflection path, traces each as a sequential path, and weights brightness by the Fresnel/coating reflectance (AR coatings suppress ghosts ~9×).
 - Immutable, self-contained trace **results** (each carries its own system snapshot and wavelength).
 
-## Roadmap (v0.5+)
+## Roadmap (v0.6+)
 
-**Ghost / double-bounce** stray-light analysis (enumerated reflection paths weighted by the coating reflectance); a **propagating coordinate break** (tilted / folded / off-axis systems, building on the mirror support); general multi-DOF compensators and an MTF tolerancing criterion; a damped-least-squares optimizer with an operand/merit-function system; dispersive coating `n(λ)`; Zemax `.zmx` import; YAML/JSON save-load; a larger glass catalog. (Longer term: a non-sequential engine for illumination and scatter-based stray light.)
+A **propagating coordinate break** (tilted / folded / off-axis systems, building on the mirror support); general multi-DOF compensators and an MTF tolerancing criterion; next-tier DLS operands (lateral/axial colour, edge-thickness — telecentricity, distortion and divergence done); dispersive coating `n(λ)`; Zemax `.zmx` import; YAML/JSON save-load; a larger glass catalog. (Longer term: a **non-sequential engine** for illumination and scatter-based stray light.)
+
+## Corrections / fixes
+
+- **Wavefront OPD now includes the image-space refractive index (2026-11-05).** The RMS wavefront error
+  measures each ray's optical path to the image point as `OPL_through_system + n_image · (final segment)`.
+  The final surface→image segment used to be counted as geometric distance (an implicit `n = 1`), which was
+  exact for an image in air but wrong when the image forms in another medium (immersion / oil objective,
+  image inside glass). It is now scaled by the image-space index, captured at trace time (so it is
+  mirror-aware) and exposed as `TraceResult.n_image`. Air-space results are unchanged (`n_image = 1.0`).
 
 ## Install
 
