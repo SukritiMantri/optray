@@ -1,0 +1,5 @@
+# Keep GitHub's language bar representative of the library itself (Python),
+# rather than the example notebooks, whose size is dominated by embedded
+# plot images. Notebooks still render normally on GitHub; they are only
+# excluded from the language statistics.
+*.ipynb linguist-documentation
