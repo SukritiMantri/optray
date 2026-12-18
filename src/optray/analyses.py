@@ -46,8 +46,13 @@ class Wavefront:
         return _plot_wavefront(self)
 
 
-def spot(result, airy=True, plot=True) -> Spot:
+def spot(result, airy=True, plot=True, plane=None) -> Spot:
     """Spot diagram + RMS/GEO radius, with an optional Airy-disk reference.
+
+    ``plane`` : evaluate the spot at this axial plane ``z`` [mm] instead of the field's own best focus
+    (``None``, the default). Use ``system.image_plane_z`` for the spot on the common flat sensor — e.g.
+    the defocus a curved field actually shows, or to match a convention that reports at a fixed plane.
+    Ignored for an afocal (angular) spot.
 
     For an **afocal** system (``system.afocal``) the output is collimated, so the spot is **angular**:
     ray angles about the mean output direction, in **mrad**, with the angular Airy radius
@@ -64,7 +69,7 @@ def spot(result, airy=True, plot=True) -> Spot:
         if plot:
             _plot_spot(sp, True)
         return sp
-    zf = result.best_focus
+    zf = result.best_focus if plane is None else float(plane)
     Pl, dl = result.P[result.alive], result.d[result.alive]
     t = (zf - Pl[:, 2]) / dl[:, 2]
     xf, yf = Pl[:, 0] + dl[:, 0] * t, Pl[:, 1] + dl[:, 1] * t
@@ -498,16 +503,18 @@ class PolychromaticSpot:
     xs: list                    # list of per-λ x arrays [µm] about the combined centroid
     ys: list                    # list of per-λ y arrays [µm]
     rms_um: float               # weighted RMS radius [µm]
+    airy_um: float = float("inf")   # primary-λ Airy radius [µm]; inf → not drawn
 
     def plot(self):
         return _plot_poly_spot(self)
 
 
-def polychromatic_spot(spec, plot=True) -> PolychromaticSpot:
+def polychromatic_spot(spec, airy=True, plot=True) -> PolychromaticSpot:
     """Overlay every wavelength's spot at the reference (primary-focus) plane, weighted.
 
     This is what a white point source looks like on the detector: the combined RMS
-    folds in both geometric aberration and chromatic blur."""
+    folds in both geometric aberration and chromatic blur. ``airy=True`` records the
+    primary-wavelength Airy radius so the plot can draw the diffraction-disk reference."""
     zf = spec.reference_focus
     w = np.array(spec.weights, float)
     pts = [_centroid_at(r, zf)[2:] for r in spec.results]                   # [(xf,yf), ...]
@@ -517,7 +524,8 @@ def polychromatic_spot(spec, plot=True) -> PolychromaticSpot:
     ys = [(yf - yc) * 1e3 for xf, yf in pts]
     num = sum(wi * float(np.mean(xi ** 2 + yi ** 2)) for wi, xi, yi in zip(w, xs, ys))
     rms = float(np.sqrt(num / w.sum()))
-    obj = PolychromaticSpot(np.array(spec.wavelengths, float), w, xs, ys, rms)
+    airy_um = spot(spec.primary, plot=False).airy_um if airy else float("inf")
+    obj = PolychromaticSpot(np.array(spec.wavelengths, float), w, xs, ys, rms, airy_um)
     if plot:
         _plot_poly_spot(obj)
     return obj
@@ -527,6 +535,10 @@ def _plot_poly_spot(ps: PolychromaticSpot):
     fig, ax = plt.subplots(figsize=(4.6, 4.6))
     for wl, xi, yi in zip(ps.wavelengths, ps.xs, ps.ys):
         ax.scatter(xi, yi, s=2, color=_wavelength_rgb(wl), alpha=0.5, label=f"{wl:.0f} nm")
+    if np.isfinite(ps.airy_um):
+        th = np.linspace(0, 2 * np.pi, 200)
+        ax.plot(ps.airy_um * np.cos(th), ps.airy_um * np.sin(th),
+                color=_ORANGE, lw=1.4, label=f"Airy disk = {ps.airy_um:.2f} µm")
     ax.set_aspect("equal")
     ax.set_xlabel("x (µm)"); ax.set_ylabel("y (µm)")
     ax.set_title(f"Polychromatic spot — weighted RMS {ps.rms_um:.2f} µm")

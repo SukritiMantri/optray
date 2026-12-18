@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: optray
+abstract: "An exact, thick-lens, non-paraxial sequential optical ray tracer and lens-design library in Python: refractive and reflective systems, off-axis and polychromatic analysis, physical-optics PSF/MTF and Zernike, optimization, a manufacturing tolerancing suite, multilayer coatings and polarization ray tracing."
+type: software
+authors:
+  - given-names: Sukriti
+    family-names: Mantri
+version: 0.6.0
+date-released: 2026-12-03
+license: MIT
+repository-code: "https://github.com/SukritiMantri/optray"
+url: "https://github.com/SukritiMantri/optray"
+keywords:
+  - optics
+  - ray-tracing
+  - lens-design
+  - optical-design
+  - physical-optics

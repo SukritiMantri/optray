@@ -411,33 +411,41 @@ class System:
         return self
 
     def sensitivity(self, elements=None, tolerances=None, n_rays=2000, focus="rms_spot",
-                    compensate=None, fab_tolerances=None, spec=None, print_spec=None):
+                    compensate=None, comp_bounds=None, comp_rays=200,
+                    fab_tolerances=None, spec=None, print_spec=None):
         """Sensitivity table: perturb each element **alignment** DOF and each surface's
         **fabrication** DOF (radius/thickness/index) to ±tolerance, recording the worst-across-field
         change in RMS wavefront / RMS spot / boresight, all at **one fixed detector plane**
         (``focus`` Quick-Focuses it; ``None`` uses the current plane). Tolerances come from ``spec``
         (a :class:`~optray.tolerance.ToleranceSpec` — per-surface/element/DOF), the legacy uniform
         dicts ``tolerances``/``fab_tolerances``, or ``spec="default"`` (the built-in set, printed).
-        ``compensate="focus"`` re-focuses each perturbed case first. See optray.tolerance."""
+        ``compensate=`` re-optimizes a compensator per perturbed case — ``"focus"`` (back-focus),
+        a handle like ``'s3.thickness'`` (air-gap shim), or a list; ``comp_bounds={handle:(lo,hi)}``,
+        ``comp_rays`` = coarse rays for the search. See optray.tolerance."""
         from .tolerance import sensitivity
         return sensitivity(self, elements, tolerances=tolerances, n_rays=n_rays,
-                           focus=focus, compensate=compensate, fab_tolerances=fab_tolerances,
+                           focus=focus, compensate=compensate, comp_bounds=comp_bounds,
+                           comp_rays=comp_rays, fab_tolerances=fab_tolerances,
                            spec=spec, print_spec=print_spec)
 
     def montecarlo(self, elements=None, tolerances=None, n_trials=200, distribution="normal",
-                   n_rays=1500, seed=None, focus="rms_spot", compensate=None, fab_tolerances=None,
+                   n_rays=1500, seed=None, focus="rms_spot", compensate=None,
+                   comp_bounds=None, comp_rays=200, fab_tolerances=None,
                    spec=None, print_spec=None):
         """Monte-Carlo tolerancing: sample all **alignment** DOFs (from ``elements``) and all
         applicable **fabrication** DOFs jointly; build/trace `n_trials` perturbed systems and collect
         worst-field criteria at **one fixed detector plane**. Tolerances come from ``spec`` (a
         :class:`~optray.tolerance.ToleranceSpec`), the legacy uniform dicts, or ``spec="default"``.
-        ``compensate="focus"`` adds a per-trial back-focus (refocus) compensator; check
-        ``result.focus_travel()`` for its required range. Returns a MonteCarloResult. See
-        optray.tolerance.montecarlo."""
+        ``compensate=`` adds per-trial compensators — ``"focus"`` (back-focus refocus), a parameter
+        handle like ``'s3.thickness'`` (air-gap shim / element despace), or a list mixing them;
+        ``comp_bounds={handle:(lo,hi)}`` limits travel, ``comp_rays`` is the coarse search ray count.
+        Check ``result.compensator_travel()`` (or ``focus_travel()``) for the required range. Returns
+        a MonteCarloResult. See optray.tolerance.montecarlo."""
         from .tolerance import montecarlo
         return montecarlo(self, elements, tolerances=tolerances, n_trials=n_trials,
                           distribution=distribution, n_rays=n_rays, seed=seed,
-                          focus=focus, compensate=compensate, fab_tolerances=fab_tolerances,
+                          focus=focus, compensate=compensate, comp_bounds=comp_bounds,
+                          comp_rays=comp_rays, fab_tolerances=fab_tolerances,
                           spec=spec, print_spec=print_spec)
 
     def inverse_sensitivity(self, elements=None, criterion="rms_waves", limit=0.05, mode="delta",

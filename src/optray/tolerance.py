@@ -22,6 +22,7 @@ from dataclasses import dataclass, field as _field
 from typing import List, Tuple, Optional
 import copy
 import numpy as np
+from scipy.optimize import minimize, minimize_scalar
 
 DEFAULT_TOLERANCES = {"tx": 0.1, "ty": 0.1, "dx": 0.02, "dy": 0.02, "dz": 0.02}
 _DOFS = ["tx", "ty", "dx", "dy", "dz"]
@@ -230,6 +231,78 @@ def _focused_base(system, focus):
     return base, base.image_plane_z
 
 
+def _parse_compensators(compensate):
+    """Normalize the ``compensate=`` argument to a list of handles.
+    ``None`` → []; ``"focus"`` or a single handle string → ``["focus"]``/``[handle]``;
+    a list/tuple → as given. 'focus' means Quick-Focus the detector plane; any other entry is a
+    parameter handle like ``'s3.thickness'`` (an air-gap shim / element despace)."""
+    if compensate is None:
+        return []
+    if isinstance(compensate, str):
+        return [compensate]
+    return list(compensate)
+
+
+def _compensate(s, handles, bounds, comp_crit, z_det, comp_rays):
+    """Adjust the compensator DOFs on a perturbed system ``s`` to minimize ``comp_crit`` at the fixed
+    detector plane ``z_det`` (Zemax-style: re-optimize compensators per perturbed case), then score.
+
+    ``handles`` : list of parameter handles (e.g. ``'s3.thickness'``) and/or ``'focus'``.
+    ``bounds``  : ``{handle: (lo, hi)}`` mechanical travel limits (optional per handle).
+    Method ladder (kept lightweight — this runs every trial): a single non-focus handle → 1-D
+    ``minimize_scalar``; ≥2 → a short ``Nelder-Mead``; ``'focus'`` → the fast analytic ``focus()``
+    Quick-Focus, applied **last**. All at coarse ``comp_rays``; the caller scores at full rays.
+    Returns ``(z_eval, travel)`` — the detector plane after compensation and a ``{handle: Δ}`` map of
+    the adjustment applied to each compensator (signed, from its pre-compensation value)."""
+    from .optimize import _accessors
+    idx = {"rms_waves": 0, "rms_spot": 1, "divergence": 2}.get(comp_crit, 1)
+    knobs = [h for h in handles if h != "focus"]
+    travel = {}
+
+    def worst():                                           # worst-field criterion at the fixed plane
+        return max(p[idx] for p in _per_field(s, comp_rays, z_det))
+
+    if knobs:
+        gets, sets = zip(*[_accessors(s, h) for h in knobs])
+        x0 = [g() for g in gets]
+
+        def brk(h, v):                                     # finite search bracket for handle h
+            lo, hi = bounds.get(h, (None, None))
+            D = 5 * abs(v) + 20.0
+            lo = max(0.0, v - D) if lo is None else lo     # thickness can't go negative
+            hi = v + D if hi is None else hi
+            return lo, hi
+
+        if len(knobs) == 1:
+            lo, hi = brk(knobs[0], x0[0])
+            r = minimize_scalar(lambda v: (sets[0](v), worst())[1],
+                                bounds=(lo, hi), method="bounded")
+            sets[0](float(r.x))
+        else:
+            bb = [brk(h, v) for h, v in zip(knobs, x0)]
+            def f(x):
+                for st, xi in zip(sets, x):
+                    st(float(xi))
+                return worst()
+            r = minimize(f, np.array(x0, float), method="Nelder-Mead", bounds=bb,
+                         options={"xatol": 1e-4, "fatol": 1e-6, "maxiter": 60})
+            for st, xi in zip(sets, r.x):
+                st(float(xi))
+        for h, g, v0 in zip(knobs, gets, x0):
+            travel[h] = float(g() - v0)
+
+    # The detector stays at the fixed plane z_det (shimming an internal gap moves the lenses, not the
+    # detector) — UNLESS 'focus' is a compensator, which slides the detector to best focus.
+    z_eval = z_det
+    if "focus" in handles:
+        if not getattr(s, "afocal", False):                # afocal has no focus plane → no-op
+            s.focus(comp_crit if comp_crit in ("rms_spot", "rms_waves") else "rms_spot",
+                    n_rays=comp_rays)
+            z_eval = s.image_plane_z
+        travel["focus"] = float(z_eval - z_det)
+    return z_eval, travel
+
+
 def _reduce(arr2d, field):
     """Reduce a (n_trials, n_fields) array to (n_trials,): worst-field (max) or one field."""
     a = np.asarray(arr2d, float)
@@ -306,15 +379,16 @@ class SensitivityResult:
         return ax
 
 
-def _sens_row(base, perturb, tolval, n_rays, z_det, compensate, comp_crit, nominal, nf, element, dof):
+def _sens_row(base, perturb, tolval, n_rays, z_det, handles, bounds, comp_crit, comp_rays,
+              nominal, nf, element, dof):
     """Perturb ±tolval (via ``perturb(system, value)``), score vs nominal at the fixed plane
-    (or a per-case refocus), and build one :class:`SensitivityRow` (worst-field + per-field)."""
+    (or after re-optimizing the compensators), and build one :class:`SensitivityRow`."""
     dW = np.zeros(nf); dS = np.zeros(nf); dD = np.zeros(nf); dB = np.zeros(nf)
     for sgn in (+1, -1):
         s = copy.deepcopy(base)
         perturb(s, sgn * tolval)
-        if compensate == "focus":
-            s.focus(comp_crit, n_rays=n_rays); z_eval = s.image_plane_z
+        if handles:
+            z_eval, _ = _compensate(s, handles, bounds, comp_crit, z_det, comp_rays)
         else:
             z_eval = z_det
         for i, ((rw0, rs0, dv0, x0, y0), (rw, rs, dv, x, y)) in enumerate(zip(nominal, _per_field(s, n_rays, z_eval))):
@@ -334,7 +408,8 @@ def _spec_summary(spec):
 
 
 def sensitivity(system, elements=None, tolerances: Optional[dict] = None, n_rays: int = 2000,
-                focus: Optional[str] = "rms_spot", compensate: Optional[str] = None,
+                focus: Optional[str] = "rms_spot", compensate=None,
+                comp_bounds: Optional[dict] = None, comp_rays: int = 200,
                 fab_tolerances: Optional[dict] = None, spec=None, print_spec=None):
     """Sensitivity table for `system` (keeps every field).
 
@@ -350,8 +425,8 @@ def sensitivity(system, elements=None, tolerances: Optional[dict] = None, n_rays
     Quick-Focuses it, ``None`` uses the current plane); ``compensate="focus"`` re-focuses each
     perturbed case first. Returns a :class:`SensitivityResult`.
     """
-    if compensate not in (None, "focus"):
-        raise ValueError("compensate must be None or 'focus'")
+    handles = _parse_compensators(compensate)
+    comp_bounds = comp_bounds or {}
     elements = elements or []
     spec = _coerce_spec(spec, tolerances, fab_tolerances)
     if print_spec or (print_spec is None and spec.from_defaults):
@@ -364,15 +439,15 @@ def sensitivity(system, elements=None, tolerances: Optional[dict] = None, n_rays
     for (f, l) in elements:                                         # alignment DOFs (per element)
         for dof in _DOFS:
             rows.append(_sens_row(base, lambda s, v, f=f, l=l, dof=dof: _apply(s, f, l, dof, v),
-                                  spec.align(dof, f, l), n_rays, z_det, compensate, comp_crit,
-                                  nominal, nf, (f, l), dof))
+                                  spec.align(dof, f, l), n_rays, z_det, handles, comp_bounds,
+                                  comp_crit, comp_rays, nominal, nf, (f, l), dof))
     if spec.has_fab():                                              # fabrication DOFs (per surface)
         for dof in _FAB_DOFS:
             for i in _fab_surfaces(base, dof):
                 tv = spec.fab(dof, i + 1, base.surfaces[i].radius)
                 rows.append(_sens_row(base, lambda s, v, i=i, dof=dof: _apply_fab(s, i, dof, v),
-                                      tv, n_rays, z_det, compensate, comp_crit,
-                                      nominal, nf, (i + 1, i + 1), dof))
+                                      tv, n_rays, z_det, handles, comp_bounds,
+                                      comp_crit, comp_rays, nominal, nf, (i + 1, i + 1), dof))
     return SensitivityResult(nominal, rows, _spec_summary(spec), bool(getattr(system, "afocal", False)))
 
 
@@ -421,10 +496,30 @@ class MonteCarloResult:
     n_trials: int
     distribution: str
     tolerances: dict
-    compensate: Optional[str] = None    # None or "focus" (per-trial refocus compensator)
-    compensator: Optional[np.ndarray] = None   # (n_trials,) back-focus shift [mm] if compensated
+    compensate: object = None           # None, "focus", a handle, or a list of handles
+    compensator: Optional[np.ndarray] = None   # (n_trials,) back-focus shift [mm] (back-compat)
     fab_tolerances: Optional[dict] = None      # fabrication tolerances used (None if alignment-only)
     afocal: bool = False                       # spot/criteria angular (mrad) when afocal
+    comp_handles: Optional[list] = None        # compensator handles used (incl. 'focus')
+    comp_travel: Optional[dict] = None         # {handle: (n_trials,) per-trial adjustment [mm]}
+
+    def compensator_travel(self, handle=None):
+        """Per-compensator travel across trials [mm] — ``min``/``max``/``rms``/``p98_abs``
+        (98th-pct of |adjustment|, the practical required range). Pass a ``handle`` for one
+        compensator, or ``None`` for ``{handle: stats}`` over all. ``None`` if no compensators were
+        used. A large travel means the adjustment, though it improves yield, may be mechanically
+        impractical."""
+        if not self.comp_travel:
+            return None
+
+        def stats(c):
+            c = np.asarray(c, float)
+            return dict(min=float(c.min()), max=float(c.max()),
+                        rms=float(np.sqrt(np.mean(c ** 2))),
+                        p98_abs=float(np.percentile(np.abs(c), 98)))
+        if handle is not None:
+            return stats(self.comp_travel[handle])
+        return {h: stats(v) for h, v in self.comp_travel.items()}
 
     def focus_travel(self):
         """Back-focus compensator travel across trials [mm] — ``min``, ``max``, ``rms`` and
@@ -493,8 +588,8 @@ class MonteCarloResult:
         if isinstance(criteria, Criterion):
             criteria = [criteria]
         y = self.yield_against(criteria)
-        L = ["Tolerancing yield (%d trials%s):"
-             % (self.n_trials, ", +focus comp" if self.compensate == "focus" else "")]
+        comp_note = (", +comp[%s]" % ",".join(self.comp_handles)) if self.comp_handles else ""
+        L = ["Tolerancing yield (%d trials%s):" % (self.n_trials, comp_note)]
         for c in criteria:
             fld = "worst" if c.field == "worst" else f"f{c.field}"
             L.append("  %-14s %-10s %-8s limit=%-8g [%s]  yield %5.1f%%"
@@ -525,16 +620,16 @@ class MonteCarloResult:
     def __repr__(self):
         s = self.summary("rms_waves")
         comp = ""
-        if self.compensate == "focus":
-            ft = self.focus_travel()
-            comp = f"; +focus comp (travel ±{ft['p98_abs']:.3f} mm)"
+        if self.comp_handles:
+            comp = "; +comp[" + ",".join(self.comp_handles) + "]"
         return (f"MonteCarloResult({self.n_trials} trials, {self.distribution}{comp}; worst-field "
                 f"rms_waves mean={s['mean']:.3f} p90={s['p90']:.3f} worst={s['worst']:.3f})")
 
 
 def montecarlo(system, elements=None, tolerances: Optional[dict] = None, n_trials: int = 200,
                distribution: str = "normal", n_rays: int = 1500, seed=None,
-               focus: Optional[str] = "rms_spot", compensate: Optional[str] = None,
+               focus: Optional[str] = "rms_spot", compensate=None,
+               comp_bounds: Optional[dict] = None, comp_rays: int = 200,
                fab_tolerances: Optional[dict] = None, spec=None, print_spec=None):
     """Monte-Carlo tolerancing: sample **all** DOFs jointly from their tolerances, build/trace
     `n_trials` perturbed systems, and collect **per-field** criteria.
@@ -546,14 +641,19 @@ def montecarlo(system, elements=None, tolerances: Optional[dict] = None, n_trial
     (printed unless ``print_spec=False``). All criteria are evaluated at **one fixed detector plane**
     (``focus`` Quick-Focuses it, or ``None`` uses the current plane).
 
-    ``compensate="focus"`` turns on a **back-focus compensator**: each perturbed trial is
-    re-focused (its own Quick-Focus) before scoring — the standard "refocus recovers yield"
-    analysis. The per-trial refocus shift is recorded; see :meth:`MonteCarloResult.focus_travel`.
+    **Compensators** (``compensate=``): the DOFs you are allowed to adjust at assembly to recover
+    performance — each perturbed trial re-optimizes them (against ``comp_crit`` = the ``focus``
+    criterion) before scoring, Zemax-style. Accepts ``"focus"`` (back-focus refocus — the detector
+    plane), a parameter handle like ``'s3.thickness'`` (an air-gap shim / element despace), or a
+    **list** mixing them (``['s3.thickness', 'focus']``). ``comp_bounds={handle: (lo, hi)}`` sets
+    mechanical travel limits; ``comp_rays`` (default 200) is the coarse ray count for the compensator
+    search (scoring still uses ``n_rays``). Per-compensator travel is recorded — see
+    :meth:`MonteCarloResult.compensator_travel` (and :meth:`focus_travel` for the back-focus case).
     Returns a :class:`MonteCarloResult` — use ``.summary`` / ``.yield_fraction`` / ``.histogram``
     with ``field=`` ("worst" or an index) and ``mode=`` ("absolute" or "delta").
     """
-    if compensate not in (None, "focus"):
-        raise ValueError("compensate must be None or 'focus'")
+    handles = _parse_compensators(compensate)
+    comp_bounds = comp_bounds or {}
     elements = elements or []
     spec = _coerce_spec(spec, tolerances, fab_tolerances)
     if print_spec or (print_spec is None and spec.from_defaults):
@@ -565,7 +665,8 @@ def montecarlo(system, elements=None, tolerances: Optional[dict] = None, n_trial
     nominal = _per_field(base, n_rays, z_det)
     nom_x = np.array([n[3] for n in nominal])
     nom_y = np.array([n[4] for n in nominal])
-    RW, RS, DV, BS, COMP = [], [], [], [], []
+    RW, RS, DV, BS = [], [], [], []
+    COMP_T = {h: [] for h in handles}                   # per-compensator travel across trials
     for _ in range(n_trials):
         s = copy.deepcopy(base)
         for (f, l) in elements:                         # alignment perturbations (per element)
@@ -580,24 +681,26 @@ def montecarlo(system, elements=None, tolerances: Optional[dict] = None, n_trial
                 for i in _fab_surfaces(s, dof):
                     tv = spec.fab(dof, i + 1, s.surfaces[i].radius)
                     _apply_fab(s, i, dof, _sample(rng, tv, distribution))
-        if compensate == "focus":                      # refocus this trial (back-focus comp)
-            s.focus(comp_crit, n_rays=n_rays)
-            z_eval = s.image_plane_z
+        if handles:                                     # re-optimize the compensators (Zemax-style)
+            z_eval, travel = _compensate(s, handles, comp_bounds, comp_crit, z_det, comp_rays)
+            for h in handles:
+                COMP_T[h].append(travel.get(h, 0.0))
         else:
             z_eval = z_det
-        COMP.append(z_eval - z_det)
         pert = _per_field(s, n_rays, z_eval)
         RW.append([p[0] for p in pert])
         RS.append([p[1] for p in pert])
         DV.append([p[2] for p in pert])
         BS.append([float(np.hypot(p[3] - nx, p[4] - ny) * 1e3)
                    for p, nx, ny in zip(pert, nom_x, nom_y)])
-    comp_arr = np.array(COMP) if compensate == "focus" else None
+    comp_travel = {h: np.array(v, float) for h, v in COMP_T.items()} if handles else None
+    comp_arr = comp_travel.get("focus") if comp_travel else None   # back-compat focus-shift array
     fab_summary = ({"radius": spec.radius, "radius_pct": spec.radius_pct,
                     "thickness": spec.thickness, "index": spec.index} if fab_on else None)
     return MonteCarloResult(nominal, np.array(RW), np.array(RS), np.array(DV), np.array(BS),
                             n_trials, distribution, _spec_summary(spec), compensate, comp_arr, fab_summary,
-                            bool(getattr(system, "afocal", False)))
+                            bool(getattr(system, "afocal", False)),
+                            comp_handles=(handles or None), comp_travel=comp_travel)
 
 
 # ───────────────────────── inverse sensitivity ─────────────────────────

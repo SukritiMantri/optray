@@ -329,9 +329,9 @@ class SpectralResult:
         """Image height vs wavelength at the reference plane (lateral colour)."""
         from . import analyses; return analyses.lateral_color(self, plot)
 
-    def polychromatic_spot(self, plot=True):
+    def polychromatic_spot(self, airy=True, plot=True):
         """Weighted overlay of the per-wavelength spots at the reference plane."""
-        from . import analyses; return analyses.polychromatic_spot(self, plot)
+        from . import analyses; return analyses.polychromatic_spot(self, airy=airy, plot=plot)
 
     def __repr__(self):
         return f"SpectralResult(field={self.field}, n_wavelengths={len(self.results)})"
@@ -381,9 +381,9 @@ class PolyFieldResult:
         """Lateral colour for field ``i``."""
         return self[i].lateral_color(plot)
 
-    def polychromatic_spot(self, i=0, plot=True):
+    def polychromatic_spot(self, i=0, airy=True, plot=True):
         """Polychromatic spot for field ``i`` (default on-axis)."""
-        return self[i].polychromatic_spot(plot)
+        return self[i].polychromatic_spot(airy=airy, plot=plot)
 
     def distortion(self, plot=True):
         """Chief-ray distortion vs field (primary wavelength; see optray.analyses.distortion)."""
@@ -696,9 +696,10 @@ class TraceResult:
         """2-D layout of surfaces + rays (see optray.analyses.layout)."""
         from . import analyses; return analyses.layout(self, plot)
 
-    def spot(self, airy=True, plot=True):
-        """Spot diagram + RMS/GEO radius + Airy disk (see optray.analyses.spot)."""
-        from . import analyses; return analyses.spot(self, airy, plot)
+    def spot(self, airy=True, plot=True, plane=None):
+        """Spot diagram + RMS/GEO radius + Airy disk (see optray.analyses.spot). ``plane`` evaluates at
+        a given z [mm] instead of best focus (e.g. ``system.image_plane_z`` for the flat sensor)."""
+        from . import analyses; return analyses.spot(self, airy, plot, plane=plane)
 
     def wavefront(self, plot=True):
         """Exit-pupil OPD map + RMS wavefront (see optray.analyses.wavefront)."""

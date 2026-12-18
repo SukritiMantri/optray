@@ -18,4 +18,4 @@ __all__ = ["System", "Surface", "PointSource", "Collimated", "Pupil", "GaussianM
            "ToleranceSpec", "Criterion", "Coating", "CoatingSpectrum",
            "JonesElement", "Polarizer", "Waveplate", "GhostResult", "Ghost",
            "Operand", "targets_to_operands", "optimize_dls", "DLSResult", "ABCD"]
-__version__ = "0.5.0.dev1"
+__version__ = "0.6.0"
