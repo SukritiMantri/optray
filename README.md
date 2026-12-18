@@ -1,5 +1,7 @@
 # optray
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25366020.svg)](https://doi.org/10.5281/zenodo.25366020)
+
 **A thick-lens, non-paraxial sequential optical ray tracer and lens-design toolkit — off-axis and polychromatic analysis, physical-optics PSF/MTF, Zernike decomposition, damped-least-squares optimization, a tolerancing stack (sensitivity + Monte-Carlo yield), thin-film coatings + polarization ray tracing, and double-bounce ghost analysis — written in Python.**
 
 > **Status: v0.6 (pre-1.0, in active development).** The analysis, optimization (scalar **and** damped-least-squares), tolerancing (now with **general multi-DOF compensators**), coatings + polarization, and ghost layers are implemented and tested (**237 passing tests**). The API is still settling.
@@ -245,6 +247,14 @@ Bug reports and suggestions are welcome — please [open an issue](https://githu
 ## About
 
 `optray` is a personal project by **Sukriti Mantri**, built from first principles to explore optical design, ray tracing, and the analysis / optimization / tolerancing tools a lens designer uses. I'm a **computational scientist** (computational materials background), and I'm **open to opportunities in photonics, optics, computational materials, and scientific software** — reach me on [LinkedIn](https://www.linkedin.com/in/sukriti-mantri-3901311b1/).
+
+## Citation
+
+If you use `optray` in your work, please cite it via its DOI:
+
+> Mantri, S. *optray* (v0.6.0). Zenodo. https://doi.org/10.5281/zenodo.25366020
+
+A machine-readable [`CITATION.cff`](CITATION.cff) is included, so GitHub's **"Cite this repository"** button generates the citation for you. The DOI above is the *concept* DOI and always resolves to the latest release.
 
 ## License
 

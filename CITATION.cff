@@ -7,7 +7,8 @@ authors:
   - given-names: Sukriti
     family-names: Mantri
 version: 0.6.0
-date-released: 2026-12-03
+date-released: 2026-12-17
+doi: 10.5281/zenodo.25366020
 license: MIT
 repository-code: "https://github.com/SukritiMantri/optray"
 url: "https://github.com/SukritiMantri/optray"
